@@ -1,6 +1,6 @@
 # modules/vtcheck.py
 # meta developer: @Scp079Modules
-# meta banner: https://www.malwarebytes.com/wp-content/uploads/sites/2/2021/05/asset_upload_file13254_232175.png
+# meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/virustotal_banner.jpg
 # License: MIT - You can modify this file but must keep author credit
 
 import asyncio
