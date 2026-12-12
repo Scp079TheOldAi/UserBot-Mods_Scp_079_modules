@@ -1,5 +1,5 @@
 # meta developer: @Scp079Modules
-# meta banner: https://tse2.mm.bing.net/th/id/OIF.9NvKkFsOZcJZJ5KYyqPARg?r=0&rs=1&pid=ImgDetMain&o=7&rm=3
+# meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/steam_banner.jpg
 # License: MIT - You can modify this file but must keep author credit
 # scope: hikka_min 1.6.2
 
