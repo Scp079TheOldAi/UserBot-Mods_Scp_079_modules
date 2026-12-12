@@ -20,7 +20,8 @@ import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from urllib.parse import quote
+import secrets
+from urllib.parse import quote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -515,6 +516,12 @@ class SteamMod(loader.Module):
                 validator=loader.validators.Hidden(loader.validators.String()),
             ),
             loader.ConfigValue(
+                "default_steamid",
+                "",
+                "Профиль Steam по умолчанию (SteamID64, ссылка или custom URL — для команд без указания профиля)",
+                validator=loader.validators.String(),
+            ),
+            loader.ConfigValue(
                 "default_region",
                 "kz",
                 "Регион магазина по умолчанию (ISO-код страны: kz, ru, ua, us, tr, de...)",
@@ -564,6 +571,7 @@ class SteamMod(loader.Module):
         # Антифлуд: хранит метки времени последних вызовов по user_id и in-flight блокировки запросов
         self._rate_limits: dict[int, list[float]] = {}
         self._inflight_locks: dict[str, asyncio.Lock] = {}
+        self._form_media: OrderedDict[str, bool] = OrderedDict()
 
     async def client_ready(self, client, db):
         self._client = client
@@ -604,6 +612,7 @@ class SteamMod(loader.Module):
         self.cache.clear()
         self._rate_limits.clear()
         self._inflight_locks.clear()
+        self._form_media.clear()
 
     # ================= ЗАЩИТА МОДУЛЯ (SSRF, RATE-LIMIT, SANITIZATION, LOCKS) =================
 
@@ -663,18 +672,12 @@ class SteamMod(loader.Module):
         except ValueError:
             return None, "Некорректный IP-адрес."
 
-        if (
-            ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            if not self.config["allow_private_a2s"]:
-                return None, "Запросы к локальным и зарезервированным адресам заблокированы политикой безопасности."
-
-        if ip_obj.is_private and not self.config["allow_private_a2s"]:
-            return None, "Запросы к приватным сетям (RFC 1918) отключены в конфигурации модуля."
+        if not ip_obj.is_global and not self.config["allow_private_a2s"]:
+            return (
+                None,
+                "Запросы к локальным, приватным (RFC 1918 / CGNAT) и зарезервированным адресам "
+                "отключены политикой безопасности модуля.",
+            )
 
         return resolved_ip, None
 
@@ -711,36 +714,109 @@ class SteamMod(loader.Module):
     def _visible_len(self, html_text: str) -> int:
         return len(html.unescape(re.sub(r"<[^>]+>", "", html_text or "")))
 
+    def _form_key(self, obj) -> str | None:
+        for attr in ("unit_id", "inline_message_id", "message_id", "id"):
+            val = getattr(obj, attr, None)
+            if val is not None:
+                return f"{attr}:{val}"
+        return None
+
+    def _remember_form_media(self, obj, has_media: bool):
+        key = self._form_key(obj)
+        if not key:
+            return
+        self._form_media[key] = has_media
+        self._form_media.move_to_end(key)
+        while len(self._form_media) > 300:
+            self._form_media.popitem(last=False)
+
+    def _call_has_media(self, call: InlineCall, default: bool | None = None) -> bool:
+        key = self._form_key(call)
+        if key and key in self._form_media:
+            return self._form_media[key]
+        msg = getattr(call, "message", None)
+        if msg is not None:
+            if getattr(msg, "media", None) is not None or getattr(msg, "photo", None) is not None:
+                return True
+            if getattr(msg, "text", None) is not None:
+                return False
+        return bool(default) if default is not None else False
+
+    async def _safe_form(
+        self,
+        text: str,
+        message,
+        reply_markup=None,
+        photo: str | None = None,
+    ):
+        """Отправляет инлайн-форму с автоматическим фолбэком на текст при ошибке загрузки фото с CDN."""
+        safe_photo = self._safe_url(photo) if photo else ""
+        if safe_photo:
+            cap_text = self._safe_trim_html(text, 880) if self._visible_len(text) > 960 else text
+            try:
+                form = await self.inline.form(
+                    text=cap_text,
+                    message=message,
+                    photo=safe_photo,
+                    reply_markup=reply_markup,
+                )
+                self._remember_form_media(form, True)
+                return form
+            except Exception as e:
+                logger.debug(f"inline.form with photo failed, falling back to text: {self._mask_secret(str(e))}")
+
+        body_text = self._safe_trim_html(text, 3750) if self._visible_len(text) > 3900 else text
+        form = await self.inline.form(
+            text=body_text,
+            message=message,
+            reply_markup=reply_markup,
+        )
+        self._remember_form_media(form, False)
+        return form
+
     async def _safe_edit(
         self,
         call: InlineCall,
         text: str,
         reply_markup=None,
         photo: str | None = None,
-        is_media_caption: bool = True,
+        is_media_caption: bool | None = None,
     ):
-        """Безопасное редактирование инлайн-сообщений с сохранением медиа и защитой от лимитов Telegram."""
-        if is_media_caption and self._visible_len(text) > 960:
+        """Безопасное редактирование инлайн-сообщений с учётом типа (текст/медиа) и лимитов Telegram."""
+        has_media = self._call_has_media(call, default=is_media_caption)
+        send_photo = (self._safe_url(photo) or None) if (has_media and photo) else None
+
+        if has_media and self._visible_len(text) > 960:
             text = self._safe_trim_html(text, 880)
-        elif not is_media_caption and self._visible_len(text) > 3900:
+        elif not has_media and self._visible_len(text) > 3900:
             text = self._safe_trim_html(text, 3750)
 
         try:
             kwargs = {"text": text, "reply_markup": reply_markup}
-            if photo is not None:
-                kwargs["photo"] = photo
+            if send_photo is not None:
+                kwargs["photo"] = send_photo
             await call.edit(**kwargs)
+            self._remember_form_media(call, has_media)
         except Exception as e:
             err_str = str(e).lower()
             if "not modified" in err_str:
                 await call.answer()
                 return
+            if send_photo is not None and any(
+                k in err_str for k in ("media", "photo", "webpage", "failed to get http", "bad request", "wrong file")
+            ):
+                try:
+                    await call.edit(text=text, reply_markup=reply_markup)
+                    self._remember_form_media(call, False)
+                    return
+                except Exception:
+                    pass
             if "caption" in err_str or "too long" in err_str or "message_too_long" in err_str:
-                trimmed = self._safe_trim_html(text, 760)
+                trimmed = self._safe_trim_html(text, 760 if has_media else 3500)
                 try:
                     fallback_kwargs = {"text": trimmed, "reply_markup": reply_markup}
-                    if photo is not None:
-                        fallback_kwargs["photo"] = photo
+                    if send_photo is not None:
+                        fallback_kwargs["photo"] = send_photo
                     await call.edit(**fallback_kwargs)
                     return
                 except Exception:
@@ -875,19 +951,20 @@ class SteamMod(loader.Module):
         text = re.sub(r"\[\*\]\s*", "• ", text)
 
         def _repl_url(match):
-            raw_href = html.unescape(match.group(1))
+            raw_href = html.unescape(match.group(1)).strip().strip('"\' ')
             safe_href = self._safe_url(raw_href)
-            label = match.group(2)
+            label = match.group(2).strip() or safe_href
             if not safe_href:
                 return label
             return f"<a href='{safe_href}'>{label}</a>"
 
         text = re.sub(
-            r"\[url=(https?://[^\]]+)\](.*?)\[/url\]",
+            r"\[url=(?:&quot;|&#x27;|&#39;|\"|')?(https?://[^\]]+?)(?:&quot;|&#x27;|&#39;|\"|')?\](.*?)\[/url\]",
             _repl_url,
             text,
             flags=re.IGNORECASE | re.DOTALL,
         )
+        text = re.sub(r"\[/url\]|\[url=[^\]]*\]", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\[/?[a-zA-Z0-9_=*\"'-]+\]", "", text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         return text or "<i>Описание изменений отсутствует.</i>"
@@ -905,17 +982,20 @@ class SteamMod(loader.Module):
         return "\n".join(lines)
 
     def _extract_js_object(self, text: str, var_name: str):
-        """Извлекает JS-объект (g_rgAppContextData, g_rgCurrencyData и т.п.) через JSONDecoder."""
+        """Извлекает JS-объект (g_rgAppContextData, g_rgCurrencyData и т.п.) через JSONDecoder без прыжков по HTML."""
         if not text:
             return None
-        m = re.search(rf"{re.escape(var_name)}\s*=\s*", text)
+        m = re.search(rf"\b{re.escape(var_name)}\s*=\s*", text)
         if not m:
             return None
-        start = text.find("{", m.end())
-        if start == -1:
+        idx = m.end()
+        n = len(text)
+        while idx < n and text[idx] in " \t\r\n":
+            idx += 1
+        if idx >= n or text[idx] != "{":
             return None
         try:
-            obj, _ = json.JSONDecoder().raw_decode(text, start)
+            obj, _ = json.JSONDecoder().raw_decode(text, idx)
             return obj
         except Exception:
             return None
@@ -1209,10 +1289,247 @@ class SteamMod(loader.Module):
             "hex": f"steam:{hex(sid64)[2:]}",
         }
 
+    @staticmethod
+    def _looks_like_url(token: str) -> bool:
+        low = (token or "").strip().lower()
+        if not low:
+            return False
+        if low.startswith(("http://", "https://", "www.")):
+            return True
+        if any(
+            dom in low
+            for dom in ("steamcommunity.com/", "steampowered.com/", "steamdb.info/", "t.me/", "vk.com/", "youtu.be/")
+        ):
+            return True
+        return bool(re.match(r"^[a-z0-9-]+\.[a-z]{2,12}/\S*", low))
+
+    @staticmethod
+    def _parse_steam_profile_url(url: str) -> str | dict | None:
+        """
+        Строго проверяет, что URL ведёт именно на профиль пользователя Steam:
+        steamcommunity.com/profiles/7656119... или steamcommunity.com/id/<vanity>.
+        Отклоняет ссылки на игры, группы, маркет, мастерскую и сторонние сайты.
+        """
+        raw = (url or "").strip().strip("<>()[]\"'.,;")
+        if not raw:
+            return None
+        candidate = raw if re.match(r"^https?://", raw, re.IGNORECASE) else f"https://{raw}"
+        try:
+            parsed = urlsplit(candidate)
+        except Exception:
+            return None
+        host = (parsed.hostname or "").lower()
+        if host not in ("steamcommunity.com", "www.steamcommunity.com"):
+            return None
+        path_parts = [p for p in (parsed.path or "").split("/") if p]
+        if len(path_parts) < 2:
+            return None
+        kind = path_parts[0].lower()
+        ident = path_parts[1]
+        if kind == "profiles":
+            if re.fullmatch(r"7656119[0-9]{10}", ident):
+                return ident
+            return None
+        if kind == "id":
+            if re.fullmatch(r"[a-zA-Z0-9_-]{2,64}", ident):
+                return {"type": "custom", "value": ident}
+            return None
+        return None
+
+    def _extract_profile_tokens(
+        self,
+        text: str,
+        entities=None,
+        allow_bare_vanity: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """
+        Извлекает профили Steam (ссылки на профили, SteamID64, SteamID2/3, Hex, vanity)
+        из текста и скрытых гиперссылок (entities).
+        Возвращает (валидные_токены_профилей, невалидные_ссылки_не_на_профиль).
+        """
+        valid: list[str] = []
+        bad_urls: list[str] = []
+        seen: set[str] = set()
+
+        def _push_valid(tok: str):
+            norm = tok.strip().lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                valid.append(tok.strip())
+
+        def _push_bad(u: str):
+            if u not in bad_urls:
+                bad_urls.append(u)
+
+        raw = (text or "").strip()
+        # Собираем URL из текста и скрытых гиперссылок (entities) с сохранением порядка чтения
+        positioned_urls: list[tuple[int, str]] = []
+
+        url_pat = re.compile(
+            r"(?:https?://[^\s<>()\[\]\"']+|(?:www\.)?(?:steamcommunity\.com|store\.steampowered\.com|steampowered\.com|steamdb\.info)/[^\s<>()\[\]\"']+)",
+            re.IGNORECASE,
+        )
+        scrubbed = raw
+        for m in url_pat.finditer(raw):
+            u = m.group(0).rstrip(".,;:!?)")
+            positioned_urls.append((m.start(), u))
+            scrubbed = scrubbed.replace(m.group(0), " ")
+
+        if entities:
+            for idx, ent in enumerate(entities):
+                ent_url = getattr(ent, "url", None)
+                if not ent_url:
+                    continue
+                pos = getattr(ent, "offset", None)
+                order_pos = int(pos) if isinstance(pos, int) else (len(raw) + idx + 1)
+                positioned_urls.append((order_pos, ent_url))
+
+        positioned_urls.sort(key=lambda x: x[0])
+        for _pos, u in positioned_urls:
+            if self._parse_steam_profile_url(u) is not None:
+                _push_valid(u)
+            elif self._looks_like_url(u):
+                _push_bad(u)
+
+        if not raw:
+            return valid, bad_urls
+
+        # 3) Явные идентификаторы Steam в оставшемся тексте
+        for pat in (
+            r"\b7656119[0-9]{10}\b",
+            r"\[U:1:\d+\]",
+            r"\bSTEAM_[0-5]:[01]:\d+\b",
+            r"\bsteam:[0-9a-fA-F]{15,16}\b",
+        ):
+            for m in re.finditer(pat, scrubbed, re.IGNORECASE):
+                _push_valid(m.group(0))
+                scrubbed = scrubbed.replace(m.group(0), " ")
+
+        # 4) Vanity-имена (для аргументов команды — любые подходящие токены;
+        # для ответа на сообщение — только если всё сообщение целиком состоит из 1-2 коротких ников)
+        rem_tokens = [t.strip("<>()[]\"'.,;") for t in scrubbed.split() if t.strip("<>()[]\"'.,;")]
+        for tok in rem_tokens:
+            if self._looks_like_url(tok):
+                if self._parse_steam_profile_url(tok) is not None:
+                    _push_valid(tok)
+                else:
+                    _push_bad(tok)
+            elif allow_bare_vanity and re.fullmatch(r"[a-zA-Z0-9_-]{2,32}", tok):
+                _push_valid(tok)
+
+        if not allow_bare_vanity and not valid and not bad_urls and 1 <= len(rem_tokens) <= 2:
+            if all(re.fullmatch(r"[a-zA-Z0-9_-]{2,32}", t) for t in rem_tokens):
+                for t in rem_tokens:
+                    _push_valid(t)
+
+        return valid, bad_urls
+
+    async def _resolve_two_profiles(self, m, cmd_name: str = "steamcompare") -> tuple[str | None, str | None, str | None]:
+        """
+        Универсальный разбор 2 профилей для .steamcompare и .steamcoop:
+        • 2 ссылки/ID в команде
+        • 1 ссылка/ID в команде + 1 из ответа на сообщение (включая скрытые ссылки)
+        • 2 ссылки/ID из ответа на сообщение (включая скрытые ссылки)
+        • 1 ссылка/ID + default_steamid из конфигурации
+        Все URL строго проверяются на принадлежность именно к профилю Steam.
+        """
+        args_raw = utils.get_args_raw(m).strip()
+        arg_tokens, arg_bad_urls = self._extract_profile_tokens(
+            args_raw,
+            entities=getattr(m, "entities", None),
+            allow_bare_vanity=True,
+        )
+
+        if arg_bad_urls:
+            return (
+                None,
+                None,
+                "❌ <b>Указанная ссылка не ведёт на профиль пользователя Steam.</b>\n"
+                "Используйте ссылки вида <code>steamcommunity.com/id/...</code>, "
+                "<code>steamcommunity.com/profiles/7656119...</code> или SteamID.",
+            )
+
+        reply_tokens: list[str] = []
+        reply_bad_urls: list[str] = []
+        reply = await m.get_reply_message()
+        if reply:
+            reply_tokens, reply_bad_urls = self._extract_profile_tokens(
+                reply.raw_text or "",
+                entities=getattr(reply, "entities", None),
+                allow_bare_vanity=False,
+            )
+
+        # Объединяем цели: сначала из команды, затем недостающие из ответа (без дублей)
+        combined: list[str] = list(arg_tokens)
+        seen_low = {t.lower() for t in combined}
+        for rt in reply_tokens:
+            if rt.lower() not in seen_low:
+                seen_low.add(rt.lower())
+                combined.append(rt)
+
+        # Если из ответа ничего валидного не извлеклось, но в ответе были не-профильные ссылки — сообщаем об этом
+        if len(combined) < 2 and reply_bad_urls and not reply_tokens:
+            return (
+                None,
+                None,
+                "❌ <b>В сообщении, на которое вы ответили, нет ссылки на профиль Steam</b> "
+                "(обнаружена сторонняя ссылка или ссылка на игру/группу).\n"
+                "Нужна ссылка вида <code>steamcommunity.com/id/...</code> или <code>steamcommunity.com/profiles/7656119...</code>.",
+            )
+
+        if not combined:
+            return (
+                None,
+                None,
+                f"⚠️ <b>Укажите 2 профиля Steam.</b>\n"
+                f"• В команде: <code>.{cmd_name} &lt;ссылка/ID 1&gt; &lt;ссылка/ID 2&gt;</code>\n"
+                f"• Команда + ответ: <code>.{cmd_name} &lt;ссылка/ID 1&gt;</code> в ответ на сообщение со 2-й ссылкой\n"
+                f"• Из ответа: <code>.{cmd_name}</code> в ответ на сообщение с двумя ссылками на профили",
+            )
+
+        if len(combined) == 1:
+            default_sid = await self._resolve_steamid(None)
+            if not default_sid:
+                return (
+                    None,
+                    None,
+                    "⚠️ <b>Найден только 1 профиль.</b>\n"
+                    "Укажите второй профиль в команде, ответьте на сообщение со ссылкой на профиль "
+                    "или задайте <code>default_steamid</code> в <code>.config Steam</code>.",
+                )
+            sid2 = await self._resolve_steamid(combined[0])
+            if not sid2:
+                return None, None, self.strings["invalid_steamid"]
+            if default_sid == sid2:
+                return None, None, "⚠️ <b>Указан один и тот же профиль Steam — сравнивать не с кем.</b>"
+            return default_sid, sid2, None
+
+        sid1, sid2 = await asyncio.gather(
+            self._resolve_steamid(combined[0]),
+            self._resolve_steamid(combined[1]),
+        )
+        if not sid1 or not sid2:
+            return None, None, self.strings["invalid_steamid"]
+        if sid1 == sid2:
+            return None, None, "⚠️ <b>Обе ссылки ведут на один и тот же профиль Steam.</b>"
+        return sid1, sid2, None
+
     def _extract_steam_id_raw(self, text: str):
         if not text:
             return None
         text = text.strip()
+
+        # Если передана ссылка — строго проверяем, что это ссылка на профиль Steam
+        if self._looks_like_url(text):
+            return self._parse_steam_profile_url(text)
+
+        m_url = re.search(
+            r"https?://[^\s<>()\[\]\"']+|(?:www\.)?steamcommunity\.com/[^\s<>()\[\]\"']+",
+            text,
+            re.IGNORECASE,
+        )
+        if m_url:
+            return self._parse_steam_profile_url(m_url.group(0))
 
         m64 = re.search(r"\b(7656119[0-9]{10})\b", text)
         if m64:
@@ -1237,10 +1554,6 @@ class SteamMod(loader.Module):
             if STEAMID64_BASE < val < STEAMID64_BASE + 2**32:
                 return str(val)
 
-        m_custom = re.search(r"steamcommunity\.com/id/([^/?#\s]+)", text)
-        if m_custom:
-            return {"type": "custom", "value": m_custom.group(1)}
-
         if re.match(r"^[a-zA-Z0-9_-]{2,32}$", text):
             return {"type": "custom", "value": text}
 
@@ -1248,7 +1561,9 @@ class SteamMod(loader.Module):
 
     async def _resolve_steamid(self, raw_input: str | None) -> str | None:
         if not raw_input:
-            return None
+            raw_input = (self.config["default_steamid"] or "").strip()
+            if not raw_input:
+                return None
 
         extracted = self._extract_steam_id_raw(raw_input)
         if not extracted:
@@ -2191,34 +2506,65 @@ class SteamMod(loader.Module):
             self._set_cache(cache_key, games)
             return games
 
-        games_html = await self._fetch(f"https://steamcommunity.com/profiles/{steamid}/games/?tab=all&l=russian")
+        games_html = await self._fetch(
+            f"https://steamcommunity.com/profiles/{steamid}/games/?tab=all&l=russian",
+            max_bytes=12_000_000,
+        )
         games: list[dict] = []
         if games_html:
-            m = re.search(r"var\s+rgGames\s*=\s*", games_html)
-            if m:
-                start = games_html.find("[", m.end())
-                if start != -1:
+            raw_list = None
+            # 1) Современный Steam React WebUI: data-profile-gameslist="..."
+            m_react = re.search(r'data-profile-gameslist=["\']([^"\']+)["\']', games_html)
+            if m_react:
+                try:
+                    parsed_cfg = json.loads(html.unescape(m_react.group(1)))
+                    if isinstance(parsed_cfg, dict) and isinstance(parsed_cfg.get("rgGames"), list):
+                        raw_list = parsed_cfg["rgGames"]
+                except Exception:
+                    raw_list = None
+
+            # 2) Фолбэк на классический var rgGames = [...]
+            if raw_list is None:
+                m = re.search(r"var\s+rgGames\s*=\s*", games_html)
+                if m:
+                    idx = m.end()
+                    while idx < len(games_html) and games_html[idx] in " \t\r\n":
+                        idx += 1
+                    if idx < len(games_html) and games_html[idx] == "[":
+                        try:
+                            dec_list, _ = json.JSONDecoder().raw_decode(games_html, idx)
+                            if isinstance(dec_list, list):
+                                raw_list = dec_list
+                        except Exception:
+                            raw_list = None
+
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict) or not item.get("appid"):
+                        continue
+                    if item.get("playtime_forever") is not None:
+                        try:
+                            mins = int(item["playtime_forever"])
+                        except (ValueError, TypeError):
+                            mins = 0
+                    else:
+                        hrs_str = str(item.get("hours_forever") or "0").replace(",", "").strip()
+                        try:
+                            mins = int(float(hrs_str) * 60)
+                        except ValueError:
+                            mins = 0
                     try:
-                        raw_list, _ = json.JSONDecoder().raw_decode(games_html, start)
-                        if isinstance(raw_list, list):
-                            for item in raw_list:
-                                if not isinstance(item, dict) or not item.get("appid"):
-                                    continue
-                                hrs_str = str(item.get("hours_forever") or "0").replace(",", "").strip()
-                                try:
-                                    mins = int(float(hrs_str) * 60)
-                                except ValueError:
-                                    mins = 0
-                                games.append(
-                                    {
-                                        "appid": int(item["appid"]),
-                                        "name": html.unescape(str(item.get("name") or f"App {item['appid']}")),
-                                        "playtime": mins,
-                                        "playtime_2w": 0,
-                                    }
-                                )
-                    except Exception:
-                        pass
+                        mins_2w = int(item.get("playtime_2weeks") or 0)
+                    except (ValueError, TypeError):
+                        mins_2w = 0
+                    games.append(
+                        {
+                            "appid": int(item["appid"]),
+                            "name": html.unescape(str(item.get("name") or f"App {item['appid']}")),
+                            "playtime": max(0, mins),
+                            "playtime_2w": max(0, mins_2w),
+                        }
+                    )
 
         self._set_cache(cache_key, games)
         return games
@@ -3620,7 +3966,7 @@ class SteamMod(loader.Module):
             folder, off = self._read_cstring(resp, off)
             game_desc, off = self._read_cstring(resp, off)
 
-            if off + 7 > len(resp):
+            if off + 9 > len(resp):
                 return {"error": "Неполный пакет A2S_INFO от сервера."}
 
             appid, players, max_players, bots, srv_type, env, visibility, vac = struct.unpack_from(
@@ -3668,11 +4014,12 @@ class SteamMod(loader.Module):
                             break
                         score, duration = struct.unpack_from("<lf", p_resp, p_off)
                         p_off += 8
+                        safe_dur = int(duration) if (math.isfinite(duration) and duration >= 0) else 0
                         players_list.append(
                             {
                                 "name": pname.strip() or "Подключается...",
                                 "score": score,
-                                "duration": max(0, int(duration)),
+                                "duration": safe_dur,
                             }
                         )
                     players_list.sort(key=lambda x: (-x["score"], -x["duration"]))
@@ -3738,12 +4085,21 @@ class SteamMod(loader.Module):
                 group_url = f"https://steamcommunity.com/groups/{quote(q)}"
 
         if not group_url:
-            # Динамический поиск группы через страницу поиска сообщества Steam
-            search_html = await self._fetch(
-                f"https://steamcommunity.com/search/Groups/?text={quote(q)}&l=russian"
+            # Динамический поиск группы через официальный AJAX-эндпоинт сообщества Steam
+            sess_id = secrets.token_hex(12)
+            ajax_res = await self._fetch(
+                f"https://steamcommunity.com/search/SearchCommunityAjax"
+                f"?text={quote(q)}&filter=groups&sessionid={sess_id}&steamid_user=false&page=1",
+                as_json=True,
+                cookies={"sessionid": sess_id},
+                headers={
+                    "Referer": "https://steamcommunity.com/search/groups/",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
             )
-            if search_html:
-                m_found = re.search(r'href="(https://steamcommunity\.com/(?:groups|gid)/[^"?#/]+)"', search_html)
+            ajax_html = (ajax_res or {}).get("html", "") if isinstance(ajax_res, dict) else ""
+            if ajax_html:
+                m_found = re.search(r'href="(https://steamcommunity\.com/(?:groups|gid)/[^"?#/]+)"', ajax_html)
                 if m_found:
                     group_url = m_found.group(1)
 
@@ -3904,7 +4260,17 @@ class SteamMod(loader.Module):
                     player_level = int(m_lvl.group(1))
 
             if player_xp is None:
-                m_xp = re.search(r'([\d,.\s]+)\s*XP', badges_html)
+                m_xp = re.search(
+                    r'class="profile_xp_block_xp"[^>]*>[^\d<]{0,30}([\d,.\s]+)\s*XP',
+                    badges_html,
+                    re.IGNORECASE,
+                )
+                if not m_xp:
+                    m_xp = re.search(
+                        r'(?:Всего опыта|Total XP|XP)[^\d<]{0,15}([\d,.\s]+)\s*XP',
+                        badges_html,
+                        re.IGNORECASE,
+                    )
                 if m_xp:
                     digits = re.sub(r"[^\d]", "", m_xp.group(1))
                     if digits:
@@ -4675,12 +5041,23 @@ class SteamMod(loader.Module):
         kb = [nav_row] if nav_row else []
         kb.append([{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}])
 
-        await self._safe_edit(
-            call,
-            text=f"🖼 <b>Медиаматериалы — {title}</b> ({idx + 1}/{len(screens)})",
-            photo=screens[idx],
-            reply_markup=kb,
-        )
+        if self._call_has_media(call, default=True):
+            await self._safe_edit(
+                call,
+                text=f"🖼 <b>Медиаматериалы — {title}</b> ({idx + 1}/{len(screens)})",
+                photo=screens[idx],
+                reply_markup=kb,
+            )
+        else:
+            await self._safe_edit(
+                call,
+                text=(
+                    f"🖼 <b>Медиаматериалы — {title}</b> ({idx + 1}/{len(screens)})\n\n"
+                    f"🔗 <a href='{screens[idx]}'>Открыть скриншот #{idx + 1} в полном размере</a>"
+                ),
+                reply_markup=kb,
+                is_media_caption=False,
+            )
 
     def _build_page_nav(
         self,
@@ -4941,7 +5318,7 @@ class SteamMod(loader.Module):
             chunk = games[page * per_page : (page + 1) * per_page]
 
             btn_row = []
-            for idx, g in enumerate(chunk, 1):
+            for idx, g in enumerate(chunk, page * per_page + 1):
                 lines.append(f"{idx}. <b>{utils.escape_html(g['name'])}:</b> <code>{g['count']:,}</code> шт.")
                 short_n = g["name"][:16] + "…" if len(g["name"]) > 17 else g["name"]
                 btn_row.append(
@@ -5073,11 +5450,24 @@ class SteamMod(loader.Module):
 
     # ================= ФОНОВЫЙ ТРЕКЕР (.steamwatch) =================
 
+    def _get_watchlist(self) -> dict:
+        wl = self.get("watchlist", None)
+        if wl is None and getattr(self, "_db", None):
+            legacy = self._db.get("SteamMod", "watchlist", {}) or {}
+            if legacy:
+                self.set("watchlist", legacy)
+                return dict(legacy)
+            return {}
+        return dict(wl) if isinstance(wl, dict) else {}
+
+    def _save_watchlist(self, watchlist: dict):
+        self.set("watchlist", watchlist)
+
     @loader.loop(interval=1800, autostart=True)
     async def _watch_loop(self):
         if not getattr(self, "_db", None) or not getattr(self, "_client", None):
             return
-        watchlist: dict = self._db.get("SteamMod", "watchlist", {}) or {}
+        watchlist: dict = self._get_watchlist()
         if not watchlist:
             return
 
@@ -5088,7 +5478,7 @@ class SteamMod(loader.Module):
         for appid, meta in list(watchlist.items()):
             try:
                 build_info, store_res = await asyncio.gather(
-                    self._get_game_build_info(appid, use_cache=False),
+                    self._get_game_build_info(appid, use_cache=False, skip_store_api=True),
                     self._fetch(
                         f"https://store.steampowered.com/api/appdetails?appids={appid}&cc={cc}&filters=price_overview",
                         as_json=True,
@@ -5129,7 +5519,7 @@ class SteamMod(loader.Module):
                 logger.debug(f"Watch loop error for {appid}: {e}")
 
         if changed:
-            self._db.set("SteamMod", "watchlist", watchlist)
+            self._save_watchlist(watchlist)
 
         if notifications:
             try:
@@ -5165,7 +5555,7 @@ class SteamMod(loader.Module):
             await utils.answer(m, self.strings["invalid_steamid"])
             return
 
-        await self.inline.form(
+        await self._safe_form(
             text=self._render_profile_card(prof),
             message=m,
             photo=self._safe_url(prof.get("avatar", "")) or None,
@@ -5195,7 +5585,7 @@ class SteamMod(loader.Module):
             await utils.answer(m, self.strings["game_not_found"])
             return
 
-        await self.inline.form(
+        await self._safe_form(
             text=self._render_game_card(game, appid),
             message=m,
             photo=self._safe_url(game.get("header_image", "")) or None,
@@ -5253,7 +5643,7 @@ class SteamMod(loader.Module):
             kb.append(num_buttons)
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
 
-        await self.inline.form(
+        await self._safe_form(
             text="\n".join(lines),
             message=m,
             reply_markup=kb,
@@ -5281,7 +5671,7 @@ class SteamMod(loader.Module):
         title = utils.escape_html(game["name"]) if game else appid
 
         if game and game.get("is_free"):
-            await self.inline.form(
+            await self._safe_form(
                 text=f"💱 <b>Региональные цены — {title}:</b>\n\nℹ️ Продукт бесплатен во всех регионах.",
                 message=m,
                 reply_markup=[
@@ -5314,7 +5704,7 @@ class SteamMod(loader.Module):
         kb.append([{"text": "🎮 Карточка продукта", "callback": self._cb_game_main, "args": (appid,)}])
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
 
-        await self.inline.form(text=text, message=m, reply_markup=kb)
+        await self._safe_form(text=text, message=m, reply_markup=kb)
 
     @loader.command(ru_doc="Актуальные скидки в магазине Steam")
     async def steamdeals(self, m):
@@ -5427,7 +5817,7 @@ class SteamMod(loader.Module):
         if is_edit:
             await self._safe_edit(target, text=text, photo=self._safe_url(deal.get("large_capsule_image", "")) or None, reply_markup=kb)
         else:
-            await self.inline.form(
+            await self._safe_form(
                 text=text,
                 message=target,
                 photo=self._safe_url(deal.get("large_capsule_image", "")) or None,
@@ -5464,7 +5854,7 @@ class SteamMod(loader.Module):
             btn = {"text": f"#{idx}", "callback": self._cb_game_main, "args": (aid,)}
             (row1 if idx <= 5 else row2).append(btn)
 
-        await self.inline.form(
+        await self._safe_form(
             text="\n".join(lines),
             message=m,
             reply_markup=[row1, row2, [{"text": "✖️ Закрыть", "action": "close"}]],
@@ -5531,11 +5921,11 @@ class SteamMod(loader.Module):
         if is_edit:
             await self._safe_edit(target, text="\n".join(lines), reply_markup=kb, is_media_caption=False)
         else:
-            await self.inline.form(text="\n".join(lines), message=target, reply_markup=kb)
+            await self._safe_form(text="\n".join(lines), message=target, reply_markup=kb)
 
     async def _cb_refresh_stats(self, call: InlineCall):
         self.cache.pop("global_steam_stats", None)
-        self.cache.pop("parsed_top_8", None)
+        self.cache.pop("parsed_top_10", None)
         stats = await self._get_real_steam_stats()
         await self._send_stats_form(call, stats, is_edit=True)
 
@@ -5683,7 +6073,7 @@ class SteamMod(loader.Module):
             await utils.answer(m, "❌ <b>Предметы на Торговой площадке не найдены (или сработал лимит Steam).</b>")
             return
 
-        cache_key = f"market_res_{int(time.time())}"
+        cache_key = f"market_res_{time.time_ns()}"
         self._set_cache(cache_key, results, ttl=600)
         await self._send_market_page(m, cache_key, results, 0, is_edit=False)
 
@@ -5698,15 +6088,20 @@ class SteamMod(loader.Module):
         fallback_price = item.get("sell_price_text", "N/A")
 
         cur_id, _ = await self._get_currency_meta(self._get_base_currency())
-        ov_url = (
-            f"https://steamcommunity.com/market/priceoverview/"
-            f"?appid={aid}&currency={cur_id}&market_hash_name={quote(hash_name)}"
-        )
-        ov = await self._fetch(
-            ov_url,
-            as_json=True,
-            headers={"Referer": "https://steamcommunity.com/market/"},
-        )
+        ov_cache_key = f"market_ov_{aid}_{cur_id}_{hash_name}"
+        ov = self._get_cache(ov_cache_key, custom_ttl=300)
+        if ov is None:
+            ov_url = (
+                f"https://steamcommunity.com/market/priceoverview/"
+                f"?appid={aid}&currency={cur_id}&market_hash_name={quote(hash_name)}"
+            )
+            ov = await self._fetch(
+                ov_url,
+                as_json=True,
+                headers={"Referer": "https://steamcommunity.com/market/"},
+            )
+            if isinstance(ov, dict) and ov.get("success"):
+                self._set_cache(ov_cache_key, ov, ttl=300)
 
         lowest = (ov or {}).get("lowest_price") or fallback_price
         median = (ov or {}).get("median_price")
@@ -5744,7 +6139,7 @@ class SteamMod(loader.Module):
             kwargs = {"text": "\n".join(lines), "message": target, "reply_markup": kb}
             if photo_url:
                 kwargs["photo"] = photo_url
-            await self.inline.form(**kwargs)
+            await self._safe_form(**kwargs)
 
     async def _cb_market_nav(self, call: InlineCall, cache_key: str, idx: int):
         results = self._get_cache(cache_key)
@@ -5807,54 +6202,19 @@ class SteamMod(loader.Module):
             kb.append(row)
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
 
-        await self.inline.form(text="\n".join(lines), message=m, reply_markup=kb)
+        await self._safe_form(text="\n".join(lines), message=m, reply_markup=kb)
 
-    @loader.command(ru_doc="Сравнить два профиля Steam и найти общие игры: .steamcompare <id1> [id2]")
+    @loader.command(ru_doc="Сравнить два профиля Steam (2 в команде, 1 + ответ или 2 из ответа): .steamcompare [id1] [id2]")
     async def steamcompare(self, m):
         """Compare two Steam profiles and find common games"""
         if not self._check_rate_limit(getattr(m, "sender_id", None)):
             await utils.answer(m, self.strings["rate_limited"])
             return
 
-        raw = await self._get_query_text(m)
-        parts = raw.split() if raw else []
-        if not parts:
-            await utils.answer(
-                m,
-                "⚠️ <b>Укажите 1 или 2 профиля.</b>\n"
-                "Пример: <code>.steamcompare id1 id2</code>",
-            )
-            return
-
-        def _is_non_profile_url(token: str) -> bool:
-            low = token.lower()
-            if ("http://" in low or "https://" in low or "steamcommunity.com/" in low or "steampowered.com/" in low):
-                return not bool(re.search(r"steamcommunity\.com/(?:id|profiles)/[^/?#\s]+", low))
-            return False
-
-        if any(_is_non_profile_url(tok) for tok in parts[:2]):
-            await utils.answer(
-                m,
-                "❌ <b>Переданная ссылка не ведёт на профиль пользователя Steam.</b>\n"
-                "Укажите ссылку вида <code>steamcommunity.com/id/...</code>, <code>steamcommunity.com/profiles/...</code> или SteamID.",
-            )
-            return
-
         await utils.answer(m, self.strings["wait"])
-        if len(parts) == 1:
-            sid1 = await self._resolve_steamid(None)
-            sid2 = await self._resolve_steamid(parts[0])
-            if not sid1:
-                await utils.answer(m, self.strings["no_steamid"])
-                return
-        else:
-            sid1, sid2 = await asyncio.gather(
-                self._resolve_steamid(parts[0]),
-                self._resolve_steamid(parts[1]),
-            )
-
-        if not sid1 or not sid2:
-            await utils.answer(m, self.strings["invalid_steamid"])
+        sid1, sid2, err_msg = await self._resolve_two_profiles(m, cmd_name="steamcompare")
+        if err_msg or not sid1 or not sid2:
+            await utils.answer(m, err_msg or self.strings["invalid_steamid"])
             return
 
         p1, p2, g1_list, g2_list, f1_list, f2_list = await asyncio.gather(
@@ -6018,7 +6378,7 @@ class SteamMod(loader.Module):
                 {"text": "✖️ Закрыть", "action": "close"},
             ]
         ]
-        await self.inline.form(text="\n".join(lines), message=m, reply_markup=kb)
+        await self._safe_form(text="\n".join(lines), message=m, reply_markup=kb)
 
     @loader.command(ru_doc="Достижения в игре (с полным переводом названий и описаний): .steamach <игра/AppID> [профиль]")
     async def steamach(self, m):
@@ -6137,7 +6497,7 @@ class SteamMod(loader.Module):
             ],
             [{"text": "✖️ Закрыть", "action": "close"}],
         ]
-        await self.inline.form(text="\n".join(lines), message=m, reply_markup=kb)
+        await self._safe_form(text="\n".join(lines), message=m, reply_markup=kb)
 
     @loader.command(ru_doc="Калькулятор опыта и карточек для уровня Steam: .steamlvl <текущий> <целевой>")
     async def steamlvl(self, m):
@@ -6194,7 +6554,7 @@ class SteamMod(loader.Module):
             return
 
         raw = utils.get_args_raw(m).strip()
-        watchlist: dict = self._db.get("SteamMod", "watchlist", {}) or {}
+        watchlist: dict = self._get_watchlist()
 
         if not raw or raw.lower() == "list":
             if not watchlist:
@@ -6223,7 +6583,7 @@ class SteamMod(loader.Module):
             aid = target if target.isdigit() else await self._resolve_appid(target)
             if aid and aid in watchlist:
                 removed = watchlist.pop(aid)
-                self._db.set("SteamMod", "watchlist", watchlist)
+                self._save_watchlist(watchlist)
                 await utils.answer(
                     m,
                     f"🗑️ <b>{utils.escape_html(removed.get('name', aid))}</b> удалена из отслеживания.",
@@ -6245,7 +6605,7 @@ class SteamMod(loader.Module):
                     f"https://store.steampowered.com/api/appdetails?appids={appid}&cc={cc}&l=russian&filters=basic,price_overview",
                     as_json=True,
                 ),
-                self._get_game_build_info(appid, use_cache=False),
+                self._get_game_build_info(appid, use_cache=False, skip_store_api=True),
             )
             app_block = (store_res or {}).get(str(appid), {})
             if not app_block.get("success") or not app_block.get("data"):
@@ -6266,7 +6626,7 @@ class SteamMod(loader.Module):
                 "buildid": buildid,
                 "discount": disc,
             }
-            self._db.set("SteamMod", "watchlist", watchlist)
+            self._save_watchlist(watchlist)
             await utils.answer(
                 m,
                 f"✅ <b>{utils.escape_html(gname)}</b> (<code>{appid}</code>) добавлена в трекер.\n"
@@ -6385,7 +6745,7 @@ class SteamMod(loader.Module):
         if is_edit:
             await self._safe_edit(target, text=text, reply_markup=kb, is_media_caption=False)
         else:
-            await self.inline.form(text=text, message=target, reply_markup=kb)
+            await self._safe_form(text=text, message=target, reply_markup=kb)
 
     async def _cb_server_nav(self, call: InlineCall, host: str, port: int, page: int):
         await self._send_server_card(call, host, port, page=page, is_edit=True)
@@ -6460,7 +6820,7 @@ class SteamMod(loader.Module):
                 {"text": "✖️ Закрыть", "action": "close"},
             ]
         ]
-        await self.inline.form(
+        await self._safe_form(
             text="\n".join(lines),
             message=m,
             photo=self._safe_url(grp.get("avatar", "")) or None,
@@ -6514,12 +6874,16 @@ class SteamMod(loader.Module):
                     as_json=True,
                     retry_429=True,
                 )
-            if isinstance(res, dict):
+            if isinstance(res, dict) and any(
+                isinstance(v, dict) and v.get("success") for v in res.values()
+            ):
                 self._set_cache(b_cache, res, ttl=1800)
                 return res
             return {}
 
-        batch_results = await asyncio.gather(*[_fetch_batch(b) for b in batches[:15]])
+        max_batches = 15
+        evaluated_cap = batch_size * max_batches
+        batch_results = await asyncio.gather(*[_fetch_batch(b) for b in batches[:max_batches]])
         for b_res in batch_results:
             for aid, node in b_res.items():
                 if not isinstance(node, dict) or not node.get("success"):
@@ -6562,6 +6926,11 @@ class SteamMod(loader.Module):
             f"📦 <b>Без игрового времени (0 ч.):</b> <code>{len(unplayed)}</code> из <code>{total_games}</code> (<b>{unplayed_pct:.1f}%</b>)",
         ]
 
+        if total_games > evaluated_cap:
+            lines.append(
+                f"ℹ️ <i>Проверены цены первых {evaluated_cap} из {total_games} игр (лимит запросов Steam Store).</i>"
+            )
+
         if most_expensive:
             lines.append("\n💎 <b>Самые дорогие позиции:</b>")
             for idx, (gname, _, fmt_p) in enumerate(most_expensive[:5], 1):
@@ -6588,7 +6957,7 @@ class SteamMod(loader.Module):
             return
 
         text, kb = await self._build_worth_view(sid, with_back_to_profile=False)
-        await self.inline.form(text=text, message=m, reply_markup=kb)
+        await self._safe_form(text=text, message=m, reply_markup=kb)
 
     async def _find_coop_common_games(self, sid1: str, sid2: str) -> list[dict]:
         """Находит общие игры двух профилей и динамически фильтрует их по категориям Кооператив/Мультиплеер в Steam."""
@@ -6694,7 +7063,7 @@ class SteamMod(loader.Module):
             if is_edit:
                 await self._safe_edit(target, text=text, reply_markup=kb, is_media_caption=False)
             else:
-                await self.inline.form(text=text, message=target, reply_markup=kb)
+                await self._safe_form(text=text, message=target, reply_markup=kb)
             return
 
         per_page = 6
@@ -6725,43 +7094,22 @@ class SteamMod(loader.Module):
         if is_edit:
             await self._safe_edit(target, text=text, reply_markup=kb, is_media_caption=False)
         else:
-            await self.inline.form(text=text, message=target, reply_markup=kb)
+            await self._safe_form(text=text, message=target, reply_markup=kb)
 
     async def _cb_coop_run(self, call: InlineCall, sid1: str, sid2: str, page: int = 0):
         await self._send_coop_page(call, sid1, sid2, page=page, is_edit=True)
 
-    @loader.command(ru_doc="Общие кооперативные и мультиплеерные игры двух профилей: .steamcoop <id1> [id2]")
+    @loader.command(ru_doc="Общие кооперативные игры двух профилей (2 в команде, 1 + ответ или 2 из ответа): .steamcoop [id1] [id2]")
     async def steamcoop(self, m):
         """Find common co-op and multiplayer games between two Steam profiles"""
         if not self._check_rate_limit(getattr(m, "sender_id", None)):
             await utils.answer(m, self.strings["rate_limited"])
             return
 
-        raw = await self._get_query_text(m)
-        parts = raw.split() if raw else []
-        if not parts:
-            await utils.answer(
-                m,
-                "⚠️ <b>Укажите 1 или 2 профиля.</b>\n"
-                "Пример: <code>.steamcoop id1 id2</code>",
-            )
-            return
-
         await utils.answer(m, self.strings["wait"])
-        if len(parts) == 1:
-            sid1 = await self._resolve_steamid(None)
-            sid2 = await self._resolve_steamid(parts[0])
-            if not sid1:
-                await utils.answer(m, self.strings["no_steamid"])
-                return
-        else:
-            sid1, sid2 = await asyncio.gather(
-                self._resolve_steamid(parts[0]),
-                self._resolve_steamid(parts[1]),
-            )
-
-        if not sid1 or not sid2:
-            await utils.answer(m, self.strings["invalid_steamid"])
+        sid1, sid2, err_msg = await self._resolve_two_profiles(m, cmd_name="steamcoop")
+        if err_msg or not sid1 or not sid2:
+            await utils.answer(m, err_msg or self.strings["invalid_steamid"])
             return
 
         await self._send_coop_page(m, sid1, sid2, page=0, is_edit=False)
@@ -6841,7 +7189,7 @@ class SteamMod(loader.Module):
             return
 
         text, kb = await self._build_badges_view(sid, page=0, with_back_to_profile=False)
-        await self.inline.form(text=text, message=m, reply_markup=kb)
+        await self._safe_form(text=text, message=m, reply_markup=kb)
 
     async def _send_random_game_page(self, target, steamid: str, backlog_only: bool, is_edit: bool):
         games = await self._get_owned_games_dynamic(steamid)
@@ -6863,15 +7211,28 @@ class SteamMod(loader.Module):
             if is_edit:
                 await self._safe_edit(target, text=msg, reply_markup=kb)
             else:
-                await self.inline.form(text=msg, message=target, reply_markup=kb)
+                await self._safe_form(text=msg, message=target, reply_markup=kb)
             return
 
         chosen = random.choice(pool)
         aid = str(chosen["appid"])
         gname = utils.escape_html(chosen["name"])
         hrs = round(chosen["playtime"] / 60, 1)
-        game_details = await self._get_game_data(aid)
-        header_img = game_details.get("header_image") if game_details else f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg"
+        cc = self._get_cc()
+        game_details = self._get_cache(f"game_{aid}_{cc}", custom_ttl=900)
+        if not game_details:
+            lite = await self._fetch(
+                f"https://store.steampowered.com/api/appdetails?appids={aid}&l=russian&cc={cc}&filters=basic,genres",
+                as_json=True,
+            )
+            node = (lite or {}).get(aid) or {}
+            if node.get("success") and isinstance(node.get("data"), dict):
+                game_details = node["data"]
+        header_img = (
+            game_details.get("header_image")
+            if isinstance(game_details, dict) and game_details.get("header_image")
+            else f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg"
+        )
 
         mode_label = "Незапущенные (0 ч.)" if backlog_only else "Вся библиотека"
         lines = [
@@ -6902,7 +7263,7 @@ class SteamMod(loader.Module):
         if is_edit:
             await self._safe_edit(target, text=text, photo=header_img, reply_markup=kb)
         else:
-            await self.inline.form(text=text, message=target, photo=header_img, reply_markup=kb)
+            await self._safe_form(text=text, message=target, photo=header_img, reply_markup=kb)
 
     async def _cb_rand_reroll(self, call: InlineCall, steamid: str, backlog_only: bool):
         await self._send_random_game_page(call, steamid, backlog_only=backlog_only, is_edit=True)
@@ -6952,25 +7313,21 @@ class SteamMod(loader.Module):
             return
 
         amount = float(m_num.group(1))
-        if amount <= 0 or amount > 10_000_000:
-            await utils.answer(m, "❌ <b>Сумма должна быть больше 0 и не превышать 10 000 000.</b>")
+        if amount < 0.03 or amount > 10_000_000:
+            await utils.answer(m, "❌ <b>Сумма должна быть от 0.03 до 10 000 000</b> (минимальная цена лота в Steam — 0.03).")
             return
 
-        # Точная целочисленная арифметика Steam Market в копейках/центах (floor(x * 0.05), min 1 ед.; floor(x * 0.10), min 1 ед.)
+        # Точная целочисленная арифметика Steam Market в копейках/центах (floor(x * 0.05), min 1; floor(x * 0.10), min 1)
         cents = round(amount * 100)
 
         def _calc_received(buyer_cents: int) -> tuple[int, int, int]:
-            if buyer_cents <= 2:
-                return 1, 0, max(0, buyer_cents - 1)
-            # Подбираем seller_cents так, чтобы seller + steam_fee + game_fee <= buyer_cents
             lo, hi = 1, buyer_cents
             best = (1, 1, 1)
             while lo <= hi:
                 mid = (lo + hi) // 2
                 s_fee = max(1, (mid * 5) // 100)
                 g_fee = max(1, (mid * 10) // 100)
-                tot = mid + s_fee + g_fee
-                if tot <= buyer_cents:
+                if mid + s_fee + g_fee <= buyer_cents:
                     best = (mid, s_fee, g_fee)
                     lo = mid + 1
                 else:
@@ -6983,10 +7340,19 @@ class SteamMod(loader.Module):
             return target_seller_cents + s_fee + g_fee, s_fee, g_fee
 
         recv_cents, fee_s1, fee_g1 = _calc_received(cents)
+        actual_buyer_cents = recv_cents + fee_s1 + fee_g1
         list_cents, fee_s2, fee_g2 = _calc_buyer_price(cents)
 
         _, base_sym = await self._get_currency_meta(self._get_base_currency())
         sym = utils.escape_html(base_sym)
+
+        gap_note = ""
+        if actual_buyer_cents < cents:
+            next_buyer, _, _ = _calc_buyer_price(recv_cents + 1)
+            gap_note = (
+                f"\n• <i>ℹ️ Цена {cents / 100:,.2f} {sym} недостижима из-за округления комиссий Steam "
+                f"(ближайшие: {actual_buyer_cents / 100:,.2f} или {next_buyer / 100:,.2f} {sym})</i>"
+            )
 
         text = (
             f"🧮 <b>Калькулятор комиссии Торговой площадки Steam</b>\n"
@@ -6994,7 +7360,7 @@ class SteamMod(loader.Module):
             f"📤 <b>1. Если покупатель платит <code>{amount:,.2f} {sym}</code>:</b>\n"
             f"• Вы получите чистыми: <b><code>{recv_cents / 100:,.2f} {sym}</code></b>\n"
             f"• Комиссия Steam (5%): <code>{fee_s1 / 100:,.2f} {sym}</code>\n"
-            f"• Комиссия игры (10%): <code>{fee_g1 / 100:,.2f} {sym}</code>\n\n"
+            f"• Комиссия игры (10%): <code>{fee_g1 / 100:,.2f} {sym}</code>{gap_note}\n\n"
             f"📥 <b>2. Чтобы получить чистыми <code>{amount:,.2f} {sym}</code>:</b>\n"
             f"• Цена для покупателя: <b><code>{list_cents / 100:,.2f} {sym}</code></b>\n"
             f"• Комиссия Steam (5%): <code>{fee_s2 / 100:,.2f} {sym}</code>\n"
