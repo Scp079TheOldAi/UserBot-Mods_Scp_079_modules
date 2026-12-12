@@ -1,4 +1,5 @@
 # meta developer: @Scp079Modules
+# meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/cityinfo_banner.jpg
 # meta desc: Подробная информация о городах, сёлах, регионах + погода
 # License: MIT - You can modify this file but must keep author credit
 
