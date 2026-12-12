@@ -1,4 +1,5 @@
 # meta developer: @Scp079Modules
+# meta banner: https://files.vgtimes.ru/posts/2026-11/thumbs/1795891820_image2.webp
 # License: MIT - You can modify this file but must keep author credit
 # scope: hikka_min 1.6.2
 
