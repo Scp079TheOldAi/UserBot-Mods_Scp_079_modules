@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tarfile
 import tempfile
 import time
@@ -22,7 +23,11 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import aiohttp
-from hikka import loader, utils
+
+try:
+    from .. import loader, utils
+except ImportError:
+    from hikka import loader, utils
 
 try:
     import py7zr
@@ -50,6 +55,7 @@ MAX_HISTORY_ITEMS = 100
 PAGE_SIZE = 12
 HISTORY_PAGE_SIZE = 8
 TG_SAFE_LIMIT = 3550
+TG_REPORT_LIMIT = 3950
 HTTP_TOTAL_TIMEOUT = 180
 ANALYSIS_POLLS = 20
 ANALYSIS_DELAY = 8
@@ -441,6 +447,7 @@ class VirusTotalChecker(loader.Module):
         self._session: Optional[aiohttp.ClientSession] = None
         self._key_cooldowns: Dict[str, float] = {}
         self._key_backoff: Dict[str, float] = {}
+        self._key_index: int = 0
         self._pending_files: Dict[str, dict] = {}
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._scan_semaphore = asyncio.Semaphore(2)
@@ -451,7 +458,7 @@ class VirusTotalChecker(loader.Module):
                 "",
                 lambda: (
                     "Ключ или несколько ключей VirusTotal API (через запятую или пробел). "
-                    "При указании нескольких ключей включается автоматическая ротация при превышении лимитов (HTTP 429)."
+                    "При указании нескольких ключей включается автоматическая ротация (round-robin) и переключение при HTTP 429."
                 ),
                 validator=loader.validators.Hidden(loader.validators.String()),
             ),
@@ -511,11 +518,28 @@ class VirusTotalChecker(loader.Module):
 
     @property
     def lang(self) -> str:
-        return self.db.get("hikka.loader", "lang", "ru") if self.db else "ru"
+        if self.db:
+            for owner in ("hikka.loader", "heroku.loader", "hikka.translations"):
+                val = self.db.get(owner, "lang", None)
+                if isinstance(val, str) and val:
+                    return val.lower()[:2]
+        return "ru"
 
     @property
     def prefix(self) -> str:
-        return self.db.get("hikka.loader", "prefix", ".") if self.db else "."
+        if hasattr(self, "get_prefix"):
+            try:
+                p = self.get_prefix()
+                if p:
+                    return p
+            except Exception:
+                pass
+        if self.db:
+            for owner in ("hikka.loader", "heroku.loader"):
+                val = self.db.get(owner, "prefix", None)
+                if val:
+                    return val
+        return "."
 
     def _(self, key: str, **kwargs) -> str:
         strings = self.strings_ru if self.lang == "ru" else self.strings_en
@@ -543,19 +567,33 @@ class VirusTotalChecker(loader.Module):
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
-    async def _pick_api_key(self) -> Optional[str]:
+    async def _pick_api_key(self, wait_if_busy: bool = True) -> Optional[str]:
+        """Round-robin key selector across all configured API keys."""
         keys = self._api_keys()
         if not keys:
             return None
         now = time.time()
-        ready = [k for k in keys if self._key_cooldowns.get(k, 0.0) <= now]
-        if ready:
-            return ready[0]
-        soonest_key = min(keys, key=lambda k: self._key_cooldowns.get(k, 0.0))
+        count = len(keys)
+        for offset in range(count):
+            idx = (self._key_index + offset) % count
+            key = keys[idx]
+            if self._key_cooldowns.get(key, 0.0) <= now:
+                self._key_index = (idx + 1) % count
+                return key
+
+        soonest_idx = min(range(count), key=lambda i: self._key_cooldowns.get(keys[i], 0.0))
+        soonest_key = keys[soonest_idx]
+        self._key_index = (soonest_idx + 1) % count
+        if not wait_if_busy:
+            return None
         wait = max(0.0, self._key_cooldowns.get(soonest_key, 0.0) - now)
         if wait > 0:
             await asyncio.sleep(min(wait, 60.0))
         return soonest_key
+
+    def _has_ready_api_key(self) -> bool:
+        now = time.time()
+        return any(self._key_cooldowns.get(k, 0.0) <= now for k in self._api_keys())
 
     # ------------------------------------------------------------------
     # Expandable Blockquote & Zero-Truncation Pagination Engine
@@ -638,7 +676,7 @@ class VirusTotalChecker(loader.Module):
         return final_pages
 
     # ------------------------------------------------------------------
-    # Cache, Pending Files & Value Formatting
+    # Cache, Pending Files (Isolated Temp Dirs) & Value Formatting
     # ------------------------------------------------------------------
 
     def _cache_get(self, key: str):
@@ -671,6 +709,15 @@ class VirusTotalChecker(loader.Module):
             for old_key in oldest:
                 self.inline_states.pop(old_key, None)
 
+    def _cleanup_temp_path(self, tmpfile: Optional[str] = None, tmpdir: Optional[str] = None):
+        if tmpdir and os.path.isdir(tmpdir):
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        elif tmpfile and os.path.exists(tmpfile):
+            try:
+                os.remove(tmpfile)
+            except OSError:
+                pass
+
     def _cleanup_expired_pending(self):
         now = time.time()
         expired = [k for k, v in self._pending_files.items() if now - v.get("created_at", 0) > PENDING_TTL]
@@ -679,11 +726,8 @@ class VirusTotalChecker(loader.Module):
 
     def _cleanup_pending(self, key: str):
         entry = self._pending_files.pop(key, None)
-        if entry and entry.get("tmpfile") and os.path.exists(entry["tmpfile"]):
-            try:
-                os.remove(entry["tmpfile"])
-            except OSError:
-                pass
+        if entry:
+            self._cleanup_temp_path(entry.get("tmpfile"), entry.get("tmpdir"))
 
     def _format_size(self, size: int) -> str:
         ru = self.lang == "ru"
@@ -779,11 +823,26 @@ class VirusTotalChecker(loader.Module):
         except ValueError:
             return False
 
+    def _normalize_domain(self, text: str) -> Optional[str]:
+        """Validate & normalize ASCII, single-char label, punycode and IDN domains."""
+        raw = (text or "").strip().lower().rstrip(".")
+        if not raw or "/" in raw or ":" in raw or " " in raw or self._is_ip(raw):
+            return None
+        try:
+            ascii_dom = raw.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+        if not ascii_dom or len(ascii_dom) > 253 or "." not in ascii_dom:
+            return None
+        if re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})",
+            ascii_dom,
+        ):
+            return ascii_dom
+        return None
+
     def _is_domain(self, text: str) -> bool:
-        val = (text or "").strip().lower().rstrip(".")
-        if not val or "/" in val or ":" in val or " " in val or len(val) > 253 or self._is_ip(val):
-            return False
-        return bool(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", val))
+        return self._normalize_domain(text) is not None
 
     def _extract_targets(self, text: Optional[str]) -> List[Tuple[str, str]]:
         if not text:
@@ -808,8 +867,8 @@ class VirusTotalChecker(loader.Module):
                 add("hash", cleaned.lower())
             elif self._is_ip(cleaned):
                 add("ip", cleaned)
-            elif self._is_domain(cleaned):
-                add("domain", cleaned.lower().rstrip("."))
+            elif (norm_dom := self._normalize_domain(cleaned)) is not None:
+                add("domain", norm_dom)
             elif "." in cleaned and "/" in cleaned and not cleaned.startswith("."):
                 candidate = "https://" + cleaned
                 parsed = urlsplit(candidate)
@@ -842,7 +901,7 @@ class VirusTotalChecker(loader.Module):
         return digest.hexdigest()
 
     def _local_triage(self, path: str, filename: str) -> dict:
-        """Synchronous static file triage: MD5/SHA-1/SHA-256, Shannon entropy, magic header check."""
+        """Synchronous static file triage: MD5/SHA-1/SHA-256, fast C-level Shannon entropy, magic header check."""
         h_md5 = hashlib.md5()
         h_sha1 = hashlib.sha1()
         h_sha256 = hashlib.sha256()
@@ -858,8 +917,10 @@ class VirusTotalChecker(loader.Module):
                 h_sha1.update(chunk)
                 h_sha256.update(chunk)
                 total_bytes += len(chunk)
-                for byte in chunk:
-                    counts[byte] += 1
+                for byte_val in range(256):
+                    c = chunk.count(byte_val)
+                    if c:
+                        counts[byte_val] += c
 
         entropy = 0.0
         if total_bytes > 0:
@@ -965,7 +1026,16 @@ class VirusTotalChecker(loader.Module):
             "api_message": str(err.get("message") or root.get("message") or raw or "")[:500],
         }
 
-    async def _request(self, method: str, url: str, *, retry: int = 4, api_key_override: Optional[str] = None, **kwargs):
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry: int = 4,
+        api_key_override: Optional[str] = None,
+        wait_on_ratelimit: bool = True,
+        **kwargs,
+    ):
         if not self._api_keys() and not api_key_override:
             return {
                 "error": "auth",
@@ -973,92 +1043,126 @@ class VirusTotalChecker(loader.Module):
                 "api_code": "AuthenticationRequiredError",
                 "api_message": "API key is not configured",
             }
-        active_key = api_key_override or await self._pick_api_key()
-        session = await self._get_session()
-        headers = {"x-apikey": active_key}
-        headers.update(kwargs.pop("headers", {}))
+
+        extra_headers = dict(kwargs.pop("headers", None) or {})
         timeout = kwargs.pop("timeout", aiohttp.ClientTimeout(total=HTTP_TOTAL_TIMEOUT))
+        session = await self._get_session()
+        codes = {
+            400: "bad_request",
+            401: "auth",
+            403: "forbidden",
+            404: "not_found",
+            405: "method_not_allowed",
+            408: "timeout",
+            409: "conflict",
+            413: "payload_too_large",
+            415: "unsupported_media",
+            422: "unprocessable",
+            429: "ratelimit",
+        }
 
-        try:
-            async with session.request(method, url, headers=headers, timeout=timeout, proxy=self._proxy(), **kwargs) as resp:
-                status = resp.status
-                payload, raw = None, ""
-                try:
-                    if "json" in resp.headers.get("Content-Type", "").lower():
-                        payload = await resp.json(content_type=None)
-                    else:
-                        raw = (await resp.text())[:2000]
-                        if raw:
-                            try:
-                                payload = json.loads(raw)
-                            except Exception:
-                                pass
-                except (aiohttp.ClientError, ValueError, TypeError):
-                    raw = "Response body could not be decoded"
+        max_attempts = max(0, int(retry)) + 1
+        last_error: dict = {"error": "internal", "http_status": 0, "api_code": "Unknown", "api_message": ""}
 
-                if status in (200, 201):
-                    self._key_backoff[active_key] = 2.0
-                    if isinstance(payload, dict):
-                        return payload
+        for attempt in range(max_attempts):
+            if api_key_override:
+                active_key = api_key_override
+            else:
+                active_key = await self._pick_api_key(wait_if_busy=wait_on_ratelimit)
+                if not active_key:
                     return {
-                        "error": "invalid_response",
-                        "http_status": status,
-                        "api_code": "InvalidResponse",
-                        "api_message": "Expected JSON object from VirusTotal",
+                        "error": "ratelimit",
+                        "http_status": 429,
+                        "api_code": "QuotaExceededError",
+                        "api_message": "All configured API keys are currently cooling down",
                     }
-                if status == 204:
-                    self._key_backoff[active_key] = 2.0
-                    return {"ok": True, "status": 204}
 
-                result = self._parse_api_error(payload, status, raw)
-                codes = {
-                    400: "bad_request",
-                    401: "auth",
-                    403: "forbidden",
-                    404: "not_found",
-                    405: "method_not_allowed",
-                    408: "timeout",
-                    409: "conflict",
-                    413: "payload_too_large",
-                    415: "unsupported_media",
-                    422: "unprocessable",
-                    429: "ratelimit",
-                }
-                if status == 429:
-                    retry_after = resp.headers.get("Retry-After")
-                    cur_backoff = self._key_backoff.get(active_key, 2.0)
-                    wait = max(1, int(retry_after)) if retry_after and retry_after.isdigit() else int(min(cur_backoff, 60))
-                    self._key_backoff[active_key] = min(cur_backoff * 2, 60.0)
-                    self._key_cooldowns[active_key] = time.time() + wait
-                    if retry > 0 and not api_key_override:
-                        return await self._request(method, url, retry=retry - 1, **kwargs)
-                if status >= 500:
-                    cur_backoff = self._key_backoff.get(active_key, 2.0)
-                    wait = int(min(cur_backoff, 30))
-                    self._key_backoff[active_key] = min(cur_backoff * 2, 30.0)
-                    if retry > 0:
-                        await asyncio.sleep(wait)
-                        return await self._request(method, url, retry=retry - 1, api_key_override=api_key_override, **kwargs)
+            headers = {"x-apikey": active_key}
+            headers.update(extra_headers)
 
-                result["error"] = codes.get(status, "server" if status >= 500 else "http_error")
-                return result
-        except asyncio.CancelledError:
-            raise
-        except asyncio.TimeoutError:
-            if retry > 0:
-                await asyncio.sleep(2)
-                return await self._request(method, url, retry=retry - 1, api_key_override=api_key_override, **kwargs)
-            return {"error": "timeout", "http_status": 0, "api_code": "ClientTimeout", "api_message": "Request timed out"}
-        except aiohttp.ClientConnectorCertificateError as exc:
-            return {"error": "tls_error", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
-        except aiohttp.ClientConnectorError as exc:
-            return {"error": "connection_error", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
-        except aiohttp.ClientError as exc:
-            return {"error": "network", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
-        except (ValueError, TypeError, OSError) as exc:
-            return {"error": "request_data", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
-        except Exception as exc:
-            return {"error": "internal", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+            try:
+                async with session.request(
+                    method, url, headers=headers, timeout=timeout, proxy=self._proxy(), **kwargs
+                ) as resp:
+                    status = resp.status
+                    payload, raw = None, ""
+                    try:
+                        if "json" in resp.headers.get("Content-Type", "").lower():
+                            payload = await resp.json(content_type=None)
+                        else:
+                            raw = (await resp.text())[:2000]
+                            if raw:
+                                try:
+                                    payload = json.loads(raw)
+                                except Exception:
+                                    pass
+                    except (aiohttp.ClientError, ValueError, TypeError):
+                        raw = "Response body could not be decoded"
+
+                    if status in (200, 201):
+                        self._key_backoff[active_key] = 2.0
+                        if isinstance(payload, dict):
+                            return payload
+                        return {
+                            "error": "invalid_response",
+                            "http_status": status,
+                            "api_code": "InvalidResponse",
+                            "api_message": "Expected JSON object from VirusTotal",
+                        }
+                    if status == 204:
+                        self._key_backoff[active_key] = 2.0
+                        return {"ok": True, "status": 204}
+
+                    result = self._parse_api_error(payload, status, raw)
+                    result["error"] = codes.get(status, "server" if status >= 500 else "http_error")
+                    last_error = result
+
+                    if status == 429:
+                        retry_after = resp.headers.get("Retry-After")
+                        cur_backoff = self._key_backoff.get(active_key, 2.0)
+                        wait = (
+                            max(1, int(retry_after))
+                            if retry_after and retry_after.isdigit()
+                            else int(min(cur_backoff, 60))
+                        )
+                        self._key_backoff[active_key] = min(cur_backoff * 2, 60.0)
+                        self._key_cooldowns[active_key] = time.time() + wait
+                        if attempt + 1 < max_attempts and not api_key_override:
+                            if self._has_ready_api_key() or wait_on_ratelimit:
+                                continue
+                        return result
+
+                    if status >= 500:
+                        cur_backoff = self._key_backoff.get(active_key, 2.0)
+                        wait = int(min(cur_backoff, 30))
+                        self._key_backoff[active_key] = min(cur_backoff * 2, 30.0)
+                        if attempt + 1 < max_attempts:
+                            await asyncio.sleep(wait)
+                            continue
+                        return result
+
+                    return result
+
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                last_error = {"error": "timeout", "http_status": 0, "api_code": "ClientTimeout", "api_message": "Request timed out"}
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(2)
+                    continue
+                return last_error
+            except aiohttp.ClientConnectorCertificateError as exc:
+                return {"error": "tls_error", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+            except aiohttp.ClientConnectorError as exc:
+                return {"error": "connection_error", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+            except aiohttp.ClientError as exc:
+                return {"error": "network", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+            except (ValueError, TypeError, OSError) as exc:
+                return {"error": "request_data", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+            except Exception as exc:
+                return {"error": "internal", "http_status": 0, "api_code": type(exc).__name__, "api_message": str(exc)[:400]}
+
+        return last_error
 
     async def _analysis_wait(self, analysis_id: str):
         for _ in range(ANALYSIS_POLLS):
@@ -1194,14 +1298,18 @@ class VirusTotalChecker(loader.Module):
                 res = await self._reanalyze_file(file_hash, report_type=report_type)
                 if isinstance(res, dict) and not res.get("error"):
                     self._cache_set(cache_key, res)
-                return res
+                    return res
+                # Если объекта ещё нет в базе VT — переходим к сценарию загрузки (или подтверждению), а не падаем с 404
+                if not (isinstance(res, dict) and res.get("error") == "not_found"):
+                    return res
+            else:
+                existing = await self._get_file_report(file_hash, report_type=report_type)
+                if isinstance(existing, dict) and not existing.get("error"):
+                    self._cache_set(cache_key, existing)
+                    return existing
+                if isinstance(existing, dict) and existing.get("error") != "not_found":
+                    return existing
 
-            existing = await self._get_file_report(file_hash, report_type=report_type)
-            if isinstance(existing, dict) and not existing.get("error"):
-                self._cache_set(cache_key, existing)
-                return existing
-            if isinstance(existing, dict) and existing.get("error") != "not_found":
-                return existing
             if not filepath or not allow_upload:
                 return {
                     "error": "not_found",
@@ -1351,7 +1459,7 @@ class VirusTotalChecker(loader.Module):
             return {"error": "parse"}
 
     # ------------------------------------------------------------------
-    # Threat Classification & Main Report Rendering
+    # Threat Classification & Safe Main Report Rendering
     # ------------------------------------------------------------------
 
     def _extract_vt_family(self, attrs: dict) -> Optional[str]:
@@ -1485,28 +1593,44 @@ class VirusTotalChecker(loader.Module):
             "risk_label": risk_label,
             "total": total,
             "det": detections,
+            "malicious": malicious,
         }
 
-    def _render_risk_summary(self, stats: dict, threats: list, result: Optional[dict] = None) -> str:
+    def _render_risk_summary(
+        self,
+        stats: dict,
+        threats: list,
+        result: Optional[dict] = None,
+        peak_source: Optional[str] = None,
+    ) -> str:
         profile = self._threat_profile(stats, threats)
         ru = self.lang == "ru"
         family, conf = self._threat_family(result or {}, threats)
         note = (" (предварительная оценка)" if ru else " (tentative)") if conf not in ("high", "vt", "none") else ""
         det_str = ("Нет данных" if ru else "Not available") if profile["det_pct"] is None else f"{profile['det_pct']:.1f}%"
         risk_str = ("Нет данных" if ru else "Not available") if profile["risk_pct"] is None else f"{profile['risk_pct']:.1f}%"
+        peak_line = ""
+        if peak_source:
+            peak_line = (
+                f"\n📌 <b>Пиковый риск по файлу:</b> <code>{html.escape(str(peak_source)[:80])}</code>"
+                if ru
+                else f"\n📌 <b>Peak risk file:</b> <code>{html.escape(str(peak_source)[:80])}</code>"
+            )
         if ru:
             return (
                 f"🧬 <b>Классификация угрозы:</b> {html.escape(profile['type'])}\n"
                 f"🏷️ <b>Семейство:</b> {html.escape(family)}{note}\n"
                 f"⚠️ <b>Оценка риска:</b> {risk_str} — <b>{profile['risk_label']}</b> "
-                f"(срабатываний: {profile['det']} из {profile['total']} · {det_str})\n"
+                f"(срабатываний: {profile['det']} из {profile['total']} · {det_str})"
+                f"{peak_line}\n"
                 f"<i>Эвристическая метрика: подозрительные вердикты учитываются с весом 0.5; показатель не является вероятностью заражения.</i>"
             )
         return (
             f"🧬 <b>Threat classification:</b> {html.escape(profile['type'])}\n"
             f"🏷️ <b>Family:</b> {html.escape(family)}{note}\n"
             f"⚠️ <b>Risk assessment:</b> {risk_str} — <b>{profile['risk_label']}</b> "
-            f"(detections: {profile['det']} of {profile['total']} · {det_str})\n"
+            f"(detections: {profile['det']} of {profile['total']} · {det_str})"
+            f"{peak_line}\n"
             f"<i>Heuristic estimate: suspicious verdicts carry 0.5 weight; this is not a probability of infection.</i>"
         )
 
@@ -1518,7 +1642,13 @@ class VirusTotalChecker(loader.Module):
             return [(e, "malicious", t) for e, t in result.get("threats", [])]
         return engines or [(e, "malicious", t) for e, t in result.get("threats", [])]
 
-    def _render_engine_list(self, engines: list, page: int = 1, mode: str = "all") -> str:
+    def _render_engine_list(
+        self,
+        engines: list,
+        page: int = 1,
+        mode: str = "all",
+        max_chars: Optional[int] = None,
+    ) -> str:
         ru = self.lang == "ru"
         if not engines:
             if mode == "detections":
@@ -1550,15 +1680,62 @@ class VirusTotalChecker(loader.Module):
             "failure": "🟠",
             "type-unsupported": "⚫",
         }
-        rows = [
-            f"▪ {icons.get(cat, 'ℹ️')} <b>{html.escape(str(eng)[:48])}</b>: <code>{html.escape(str(verdict)[:72])}</code>"
-            for eng, cat, verdict in engines[start : start + PAGE_SIZE]
-        ]
         title = (
             f"<b>{header_label}</b> · {'Страница' if ru else 'Page'} {page}/{pages} · "
             f"{'Всего записей' if ru else 'Total entries'}: {len(engines)}"
         )
-        return title + "\n" + self._q("\n".join(rows), expandable=True)
+        raw_rows = [
+            f"▪ {icons.get(cat, 'ℹ️')} <b>{html.escape(str(eng)[:48])}</b>: <code>{html.escape(str(verdict)[:72])}</code>"
+            for eng, cat, verdict in engines[start : start + PAGE_SIZE]
+        ]
+
+        if max_chars is not None:
+            # Безопасно уменьшаем число строк в блоке, чтобы гарантированно уложиться в лимит Telegram
+            budget = max_chars - len(title) - 48
+            if budget < 60:
+                return ""
+            fitted_rows: List[str] = []
+            used = 0
+            for idx, row in enumerate(raw_rows):
+                remaining = len(raw_rows) - idx - 1
+                more_note = (
+                    f"\n<i>… {'и ещё' if ru else 'and'} {remaining} {'на этой странице' if ru else 'more on this page'}</i>"
+                    if remaining > 0
+                    else ""
+                )
+                added = len(row) + (1 if fitted_rows else 0)
+                if fitted_rows and used + added + len(more_note) > budget:
+                    omitted = len(raw_rows) - idx
+                    fitted_rows.append(
+                        f"<i>… {'скрыто ещё' if ru else 'omitted'} {omitted} {'(лимит Telegram)' if ru else '(Telegram limit)'}</i>"
+                    )
+                    break
+                if not fitted_rows and added > budget:
+                    break
+                fitted_rows.append(row)
+                used += added
+            if not fitted_rows:
+                return ""
+            return title + "\n" + self._q("\n".join(fitted_rows), expandable=True)
+
+        return title + "\n" + self._q("\n".join(raw_rows), expandable=True)
+
+    def _assemble_report_with_engines(
+        self,
+        blocks: List[str],
+        engines: list,
+        page: int,
+        mode: str,
+        limit: int = TG_REPORT_LIMIT,
+    ) -> str:
+        """Assemble main report blocks + engine list without ever exceeding Telegram's 4096-char HTML limit."""
+        prefix_text = "\n\n".join(b for b in blocks if b)
+        remaining = limit - len(prefix_text) - 2
+        if remaining > 120:
+            eng_block = self._render_engine_list(engines, page, mode, max_chars=remaining)
+            if eng_block:
+                return prefix_text + "\n\n" + eng_block
+        return prefix_text
 
     def _render_result_text(self, state: dict) -> str:
         res, meta = state["result"], state["meta"]
@@ -1572,19 +1749,19 @@ class VirusTotalChecker(loader.Module):
             formats = ", ".join(html.escape(str(x)) for x in meta.get("formats", [])) or "—"
             header = (
                 f"🛡️ <b>{'ОТЧЁТ АНАЛИЗА АРХИВА' if ru else 'ARCHIVE ANALYSIS REPORT'}</b>\n\n"
-                f"📦 <b>{'Имя архива' if ru else 'Archive name'}:</b> {html.escape(str(meta.get('filename', 'archive')))}\n"
+                f"📦 <b>{'Имя архива' if ru else 'Archive name'}:</b> {html.escape(str(meta.get('filename', 'archive'))[:100])}\n"
                 f"📁 <b>{'Файлов в архиве' if ru else 'Files in archive'}:</b> {int(meta.get('file_count', 0))} "
                 f"({html.escape(str(meta.get('filetype', 'ARCHIVE')))})\n"
-                f"🧾 <b>{'Обнаруженные форматы' if ru else 'Detected formats'}:</b> {formats}\n"
+                f"🧾 <b>{'Обнаруженные форматы' if ru else 'Detected formats'}:</b> {formats[:180]}\n"
                 f"✅ <b>{'Проверено' if ru else 'Scanned'}:</b> {int(meta.get('scanned_count', 0))} · "
                 f"⚠️ <b>{'Ошибок и пропусков' if ru else 'Errors and skipped'}:</b> {int(meta.get('error_count', 0))}"
             )
         elif rtype in ("file", "hash"):
             header = self._(
                 "results_file" if rtype == "file" else "results_hash",
-                filename=html.escape(str(meta.get("filename", "unknown"))),
+                filename=html.escape(str(meta.get("filename", "unknown"))[:120]),
                 size=html.escape(str(meta.get("size", "—"))),
-                filetype=html.escape(str(meta.get("filetype", "Unknown"))),
+                filetype=html.escape(str(meta.get("filetype", "Unknown"))[:60]),
                 sha256=html.escape(str(meta.get("sha256", res.get("sha256", "—")))),
                 date_line=date_line,
             )
@@ -1595,9 +1772,9 @@ class VirusTotalChecker(loader.Module):
                 extra.append(f"🏳️ <b>{'Страна' if ru else 'Country'}:</b> {html.escape(str(em['country']))}")
             if em.get("as_owner"):
                 asn_suffix = f" (AS{em['asn']})" if em.get("asn") else ""
-                extra.append(f"🏢 <b>{'Автономная система' if ru else 'Autonomous system'}:</b> {html.escape(str(em['as_owner']))}{asn_suffix}")
+                extra.append(f"🏢 <b>{'Автономная система' if ru else 'Autonomous system'}:</b> {html.escape(str(em['as_owner'])[:80])}{asn_suffix}")
             if em.get("registrar"):
-                extra.append(f"🏢 <b>{'Регистратор' if ru else 'Registrar'}:</b> {html.escape(str(em['registrar']))}")
+                extra.append(f"🏢 <b>{'Регистратор' if ru else 'Registrar'}:</b> {html.escape(str(em['registrar'])[:80])}")
             if em.get("reputation") is not None:
                 extra.append(f"⭐ <b>{'Репутация' if ru else 'Reputation'}:</b> {em['reputation']}")
             header = self._(
@@ -1607,7 +1784,7 @@ class VirusTotalChecker(loader.Module):
                 date_line=date_line,
             )
         else:
-            header = self._("results_url", url=html.escape(str(meta.get("url", res.get("url", "—")))), date_line=date_line)
+            header = self._("results_url", url=html.escape(str(meta.get("url", res.get("url", "—")))[:220]), date_line=date_line)
 
         st = res.get("stats", {})
         stats_text = self._(
@@ -1622,7 +1799,19 @@ class VirusTotalChecker(loader.Module):
         blocks = [header.strip(), stats_text]
         if meta.get("triage"):
             blocks.append(self._render_triage_block(meta["triage"]).strip())
-        blocks.append(self._render_risk_summary(st, res.get("threats", []), res))
+
+        if rtype == "archive" and res.get("peak_stats"):
+            blocks.append(
+                self._render_risk_summary(
+                    res["peak_stats"],
+                    res.get("peak_threats") or res.get("threats", []),
+                    {"type": "archive", "family": res.get("peak_family")},
+                    peak_source=res.get("peak_file"),
+                )
+            )
+        else:
+            blocks.append(self._render_risk_summary(st, res.get("threats", []), res))
+
         if not res.get("threats"):
             if rtype == "archive" and self._threat_profile(st, []).get("total", 0) == 0:
                 blocks.append(
@@ -1632,12 +1821,10 @@ class VirusTotalChecker(loader.Module):
                 )
             else:
                 blocks.append(self._("no_detections"))
-        if eng_block := self._render_engine_list(self._filtered_engines(res, mode), page, mode):
-            blocks.append(eng_block)
-        return "\n\n".join(blocks)
+        return self._assemble_report_with_engines(blocks, self._filtered_engines(res, mode), page, mode)
 
     # ------------------------------------------------------------------
-    # Extended Tabs (Full Field Coverage + Cache + Pagination)
+    # Extended Tabs (Full Field Coverage + Rate-Limit Aware + Pagination)
     # ------------------------------------------------------------------
 
     def _extra_id_kind(self, result: dict) -> Tuple[str, str]:
@@ -1659,6 +1846,9 @@ class VirusTotalChecker(loader.Module):
             return cached
 
         payload = None
+        rate_limited = False
+        has_multi_keys = len(self._api_keys()) > 1
+
         if tab == "details":
             data = await self._request("GET", f"{VT_API}/{kind}/{oid}")
             if not isinstance(data, dict) or data.get("error"):
@@ -1672,36 +1862,61 @@ class VirusTotalChecker(loader.Module):
             rel_map = {
                 "files": (
                     "contacted_domains", "contacted_ips", "contacted_urls",
-                    "execution_parents", "execution_children", "dropped_files",
+                    "dropped_files", "execution_parents", "execution_children",
                 ),
                 "ip_addresses": ("resolutions", "communicating_files", "downloaded_files", "urls"),
-                "domains": ("subdomains", "resolutions", "communicating_files", "urls"),
+                "domains": ("resolutions", "subdomains", "communicating_files", "urls"),
             }
             if kind not in rel_map:
                 return {"error": "unavailable"}
             output = {}
-            for name in rel_map[kind]:
-                data = await self._request("GET", f"{VT_API}/{kind}/{oid}/{name}", params={"limit": 15})
+            fetched_any = False
+            for idx, name in enumerate(rel_map[kind]):
+                # Не вешаем пользователя на 60+ сек при 429 на бесплатном ключе: при наличии частичных данных завершаем мягко
+                allow_wait = has_multi_keys or (idx == 0 and not fetched_any)
+                sub_retry = 2 if has_multi_keys else (1 if idx == 0 else 0)
+                data = await self._request(
+                    "GET",
+                    f"{VT_API}/{kind}/{oid}/{name}",
+                    params={"limit": 15},
+                    retry=sub_retry,
+                    wait_on_ratelimit=allow_wait,
+                )
                 if isinstance(data, dict) and not data.get("error"):
                     output[name] = data.get("data", [])
+                    fetched_any = True
+                elif isinstance(data, dict) and data.get("error") == "ratelimit":
+                    rate_limited = True
+                    if not fetched_any:
+                        return data
+                    break
                 elif isinstance(data, dict) and data.get("error") not in ("forbidden", "not_found"):
                     output[name] = {"error": data.get("error")}
                 else:
                     output[name] = []
-            payload = {"relationships": output}
+            payload = {"relationships": output, "rate_limited": rate_limited}
 
         elif tab == "behavior":
             if kind != "files":
                 return {"error": "unavailable"}
             summary = await self._request("GET", f"{VT_API}/files/{oid}/behaviour_summary")
-            reports = await self._request("GET", f"{VT_API}/files/{oid}/behaviours", params={"limit": 15})
             s_err = not isinstance(summary, dict) or summary.get("error")
+            reports = await self._request(
+                "GET",
+                f"{VT_API}/files/{oid}/behaviours",
+                params={"limit": 15},
+                retry=1 if has_multi_keys else 0,
+                wait_on_ratelimit=has_multi_keys or bool(s_err),
+            )
             r_err = not isinstance(reports, dict) or reports.get("error")
+            if isinstance(reports, dict) and reports.get("error") == "ratelimit":
+                rate_limited = True
             if s_err and r_err:
                 return summary or reports or {"error": "unavailable"}
             payload = {
                 "summary": summary.get("data", {}) if not s_err else {},
                 "reports": reports.get("data", []) if not r_err else [],
+                "rate_limited": rate_limited,
             }
 
         elif tab == "url_domain":
@@ -1714,18 +1929,39 @@ class VirusTotalChecker(loader.Module):
             host = (urlsplit(result.get("url") or "").hostname or "").lower().rstrip(".")
             domain_attrs = {}
             if host:
-                dom_data = await self._request("GET", f"{VT_API}/domains/{host}")
+                dom_data = await self._request(
+                    "GET",
+                    f"{VT_API}/domains/{host}",
+                    retry=1 if has_multi_keys else 0,
+                    wait_on_ratelimit=has_multi_keys,
+                )
                 if isinstance(dom_data, dict) and not dom_data.get("error"):
                     domain_attrs = (dom_data.get("data") or {}).get("attributes") or {}
+                elif isinstance(dom_data, dict) and dom_data.get("error") == "ratelimit":
+                    rate_limited = True
             redirects = {}
-            for rel in ("redirecting_to", "redirected_from"):
-                rel_data = await self._request("GET", f"{VT_API}/urls/{oid}/{rel}", params={"limit": 15})
-                redirects[rel] = rel_data.get("data", []) if isinstance(rel_data, dict) and not rel_data.get("error") else []
+            if not rate_limited:
+                for rel in ("redirecting_to", "redirected_from"):
+                    rel_data = await self._request(
+                        "GET",
+                        f"{VT_API}/urls/{oid}/{rel}",
+                        params={"limit": 15},
+                        retry=1 if has_multi_keys else 0,
+                        wait_on_ratelimit=has_multi_keys,
+                    )
+                    if isinstance(rel_data, dict) and not rel_data.get("error"):
+                        redirects[rel] = rel_data.get("data", [])
+                    else:
+                        redirects[rel] = []
+                        if isinstance(rel_data, dict) and rel_data.get("error") == "ratelimit":
+                            rate_limited = True
+                            break
             payload = {
                 "url_attributes": url_attrs,
                 "domain": host,
                 "domain_attributes": domain_attrs,
                 "redirects": redirects,
+                "rate_limited": rate_limited,
             }
 
         elif tab == "community":
@@ -1737,11 +1973,18 @@ class VirusTotalChecker(loader.Module):
         else:
             return {"error": "unknown_tab"}
 
-        self._cache_set(cache_key, payload)
+        # Не кэшируем неполный результат после 429, чтобы повторное открытие могло догрузить остаток
+        if not rate_limited:
+            self._cache_set(cache_key, payload)
         return payload
 
     def _render_extra_pages(self, tab: str, payload: dict) -> List[str]:
         ru = self.lang == "ru"
+        rl_notice = (
+            "⏱ <i>Часть дополнительных запросов пропущена из-за лимита VirusTotal API (HTTP 429). Откройте вкладку позже или добавьте дополнительные ключи API.</i>"
+            if ru
+            else "⏱ <i>Some secondary queries were skipped due to VirusTotal API rate limits (HTTP 429). Retry later or configure additional API keys.</i>"
+        )
 
         if tab == "details":
             attrs = payload.get("attributes", {})
@@ -1875,6 +2118,8 @@ class VirusTotalChecker(loader.Module):
                         )
                         lines.append(f"▪ <code>{self._display_value(name, 160)}</code> · 🔴 {det}")
                     sections.append((f"🌐 <b>{label}</b> ({len(lines)})", lines, True))
+            if payload.get("rate_limited"):
+                sections.append(("", [rl_notice], False))
             return self._paginate_sections(
                 header,
                 sections or [("", ["ℹ️ Связанные индикаторы не обнаружены." if ru else "ℹ️ No related indicators found."], False)],
@@ -1935,6 +2180,9 @@ class VirusTotalChecker(loader.Module):
                         line += f" — <i>{self._display_value(tags, 160)}</i>"
                     rep_lines.append(line)
                 sections.append((f"📦 <b>{'Отчёты песочниц' if ru else 'Sandbox reports'}</b> ({len(rep_lines)})", rep_lines, True))
+
+            if payload.get("rate_limited"):
+                sections.append(("", [rl_notice], False))
 
             return self._paginate_sections(
                 header,
@@ -2042,6 +2290,9 @@ class VirusTotalChecker(loader.Module):
             if redir_lines:
                 sections.append((f"↪️ <b>{'Цепочка перенаправлений' if ru else 'Redirection Chain'}</b> ({len(redir_lines)})", redir_lines, True))
 
+            if payload.get("rate_limited"):
+                sections.append(("", [rl_notice], False))
+
             return self._paginate_sections(header, sections)
 
         return [self._("extra_unavailable")]
@@ -2074,6 +2325,8 @@ class VirusTotalChecker(loader.Module):
                     "archive_type": report.get("archive_type"),
                     "total_files": report.get("total"),
                     "formats": report.get("formats"),
+                    "peak_risk_file": report.get("peak_file"),
+                    "peak_risk_stats": report.get("peak_stats"),
                     "aggregate_stats": report.get("stats"),
                     "scanned_files": report.get("scanned"),
                     "errors": report.get("errors"),
@@ -2088,8 +2341,10 @@ class VirusTotalChecker(loader.Module):
                 f"Total Files:   {report.get('total')}",
                 f"Scanned Files: {len(report.get('scanned', []))}",
                 f"Errors:        {len(report.get('errors', []))}",
-                "\n--- AGGREGATE DETECTION STATS ---",
             ]
+            if report.get("peak_file"):
+                lines.append(f"Peak Risk File: {report.get('peak_file')}")
+            lines.append("\n--- AGGREGATE DETECTION STATS ---")
             for key, val in (report.get("stats") or {}).items():
                 lines.append(f"{key}: {val}")
             lines.append("\n--- SCANNED FILES ---")
@@ -2217,6 +2472,10 @@ class VirusTotalChecker(loader.Module):
                     "type": "archive",
                     "stats": report.get("stats", {}),
                     "threats": report.get("threats", [])[:60],
+                    "peak_stats": report.get("peak_stats"),
+                    "peak_threats": (report.get("peak_threats") or [])[:40],
+                    "peak_file": report.get("peak_file"),
+                    "peak_family": report.get("peak_family"),
                 },
                 "meta": {
                     "filename": report.get("archive_name", "archive"),
@@ -2376,7 +2635,7 @@ class VirusTotalChecker(loader.Module):
         text = self._render_result_text(state)
         if hasattr(self, "inline") and hasattr(self.inline, "form"):
             try:
-                await self.inline.form(text=text, message=msg, reply_markup=self._build_markup(skey), disable_security=True)
+                await self.inline.form(text=text, message=msg, reply_markup=self._build_markup(skey))
                 return
             except Exception:
                 pass
@@ -2441,7 +2700,7 @@ class VirusTotalChecker(loader.Module):
         await call.answer("🔄 Выполняется повторный анализ..." if self.lang == "ru" else "🔄 Reanalyzing...")
         await call.edit(self._("reanalyzing_file", target=html.escape((res.get("sha256") or res.get("url") or "")[:120])), reply_markup=None)
         new_res = await (
-            self._scan_file(res["sha256"], force=True, report_type=rtype)
+            self._scan_file(res["sha256"], force=True, report_type=rtype, allow_upload=False)
             if rtype in ("file", "hash")
             else self._scan_url(res["url"], force=True)
         )
@@ -2610,24 +2869,35 @@ class VirusTotalChecker(loader.Module):
         await call.edit(self._("history_empty"), reply_markup=[[{"text": self._("btn_delete"), "callback": self._cb_delete_message, "args": ()}]])
 
     # ------------------------------------------------------------------
-    # Archive Extraction & Analysis
+    # Hardened Archive Extraction & Analysis (ZIP, TAR, 7Z, RAR)
     # ------------------------------------------------------------------
 
     def _sanitize_rel_path(self, raw_name: str, idx: int) -> str:
-        parts = [p for p in raw_name.replace("\\", "/").split("/") if p and p not in (".", "..")]
+        parts = [p for p in str(raw_name or "").replace("\x00", "").replace("\\", "/").split("/") if p and p not in (".", "..")]
         return "/".join(parts)[:180] if parts else f"member_{idx}"
 
-    def _copy_member_limited(self, src, dst, limit: int) -> int:
+    def _is_within_dir(self, base_dir: str, target_path: str) -> bool:
+        try:
+            real_base = os.path.realpath(base_dir)
+            real_target = os.path.realpath(target_path)
+            return os.path.commonpath([real_base, real_target]) == real_base and real_target != real_base
+        except ValueError:
+            return False
+
+    def _copy_member_limited(self, src, dst, limit: int, remaining_total: int) -> int:
         written = 0
+        hard_limit = min(limit, MAX_ARCHIVE_MEMBER_SIZE, remaining_total)
         while chunk := src.read(1024 * 1024):
             written += len(chunk)
-            if written > limit or written > MAX_ARCHIVE_MEMBER_SIZE:
-                raise ValueError("Archive member expanded beyond its declared safety limit")
+            if written > hard_limit:
+                raise ValueError("Archive member expanded beyond its safety limit")
             dst.write(chunk)
         return written
 
     def _extract_archive_safe(self, path: str, dest: str, password: Optional[str], max_files: int):
         extracted, total_size = [], 0
+        archive_disk_size = max(1, os.path.getsize(path))
+
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as arc:
                 infos = [i for i in arc.infolist() if not i.is_dir()]
@@ -2640,14 +2910,19 @@ class VirusTotalChecker(loader.Module):
                         raise ValueError(f"Archive member exceeds 128 MB limit: {info.filename[:80]}")
                     if info.compress_size and info.file_size / max(1, info.compress_size) > MAX_ARCHIVE_RATIO:
                         raise ValueError(f"Suspicious compression ratio detected: {info.filename[:80]}")
-                    total_size += info.file_size
-                    if total_size > MAX_ARCHIVE_TOTAL_SIZE:
+                    if total_size + info.file_size > MAX_ARCHIVE_TOTAL_SIZE:
                         raise ValueError("Expanded archive exceeds 512 MB safety limit")
                     rel = self._sanitize_rel_path(info.filename, idx)
                     target = os.path.join(dest, f"{idx:03d}_{os.path.basename(rel) or 'file'}")
                     try:
                         with arc.open(info, "r", pwd=password.encode("utf-8") if password else None) as s, open(target, "wb") as d:
-                            if self._copy_member_limited(s, d, min(MAX_ARCHIVE_MEMBER_SIZE, info.file_size)) != info.file_size:
+                            written = self._copy_member_limited(
+                                s,
+                                d,
+                                min(MAX_ARCHIVE_MEMBER_SIZE, info.file_size),
+                                MAX_ARCHIVE_TOTAL_SIZE - total_size,
+                            )
+                            if written != info.file_size:
                                 raise ValueError(f"Declared size mismatch: {rel[:80]}")
                     except RuntimeError as exc:
                         if "password" in str(exc).lower() or "encrypted" in str(exc).lower():
@@ -2657,7 +2932,10 @@ class VirusTotalChecker(loader.Module):
                         raise ValueError("Archive is damaged or password is incorrect") from exc
                     except NotImplementedError as exc:
                         raise ValueError("Unsupported ZIP encryption method (AES requires external extractor)") from exc
-                    extracted.append((target, rel, info.file_size))
+                    total_size += written
+                    if total_size / archive_disk_size > MAX_ARCHIVE_RATIO and total_size > 10 * 1024 * 1024:
+                        raise ValueError("Suspicious overall archive compression ratio detected")
+                    extracted.append((target, rel, written))
             return extracted, "ZIP"
 
         if tarfile.is_tarfile(path):
@@ -2668,33 +2946,82 @@ class VirusTotalChecker(loader.Module):
                 if len(members) > max_files:
                     raise ValueError(f"Archive contains too many files ({len(members)} > {max_files})")
                 for idx, member in enumerate(members):
-                    if member.size > MAX_ARCHIVE_MEMBER_SIZE or (total_size := total_size + member.size) > MAX_ARCHIVE_TOTAL_SIZE:
+                    if member.size > MAX_ARCHIVE_MEMBER_SIZE or total_size + member.size > MAX_ARCHIVE_TOTAL_SIZE:
                         raise ValueError("Expanded TAR archive exceeds safety limits")
                     if (s := arc.extractfile(member)) is None:
                         continue
                     rel = self._sanitize_rel_path(member.name, idx)
                     target = os.path.join(dest, f"{idx:03d}_{os.path.basename(rel) or 'file'}")
                     with s, open(target, "wb") as d:
-                        if self._copy_member_limited(s, d, min(MAX_ARCHIVE_MEMBER_SIZE, member.size)) != member.size:
+                        written = self._copy_member_limited(
+                            s,
+                            d,
+                            min(MAX_ARCHIVE_MEMBER_SIZE, member.size),
+                            MAX_ARCHIVE_TOTAL_SIZE - total_size,
+                        )
+                        if written != member.size:
                             raise ValueError(f"Declared size mismatch: {rel[:80]}")
-                    extracted.append((target, rel, member.size))
+                    total_size += written
+                    if total_size / archive_disk_size > MAX_ARCHIVE_RATIO and total_size > 10 * 1024 * 1024:
+                        raise ValueError("Suspicious overall TAR compression ratio detected")
+                    extracted.append((target, rel, written))
             return extracted, "TAR"
 
         if path.lower().endswith(".7z"):
             if py7zr is None:
                 raise ValueError("7Z format requires the 'py7zr' Python package")
             with py7zr.SevenZipFile(path, mode="r", password=password) as z:
-                names = [n for n in z.getnames() if not n.endswith("/")]
-                if len(names) > max_files:
-                    raise ValueError(f"Archive contains too many files ({len(names)} > {max_files})")
-                z.extractall(path=dest)
-                for idx, name in enumerate(names):
-                    full = os.path.join(dest, name)
-                    if os.path.isfile(full) and not os.path.islink(full):
-                        sz = os.path.getsize(full)
-                        if sz > MAX_ARCHIVE_MEMBER_SIZE or (total_size := total_size + sz) > MAX_ARCHIVE_TOTAL_SIZE:
-                            raise ValueError("Expanded 7Z archive exceeds safety limits")
-                        extracted.append((full, self._sanitize_rel_path(name, idx), sz))
+                # Обязательная проверка метаданных, путей и размеров ДО распаковки (защита от 7z-бомбы и Path Traversal)
+                infos = [
+                    info
+                    for info in z.list()
+                    if not getattr(info, "is_directory", False)
+                    and not getattr(info, "is_symlink", False)
+                    and not str(getattr(info, "filename", "")).endswith("/")
+                ]
+                if len(infos) > max_files:
+                    raise ValueError(f"Archive contains too many files ({len(infos)} > {max_files})")
+
+                safe_targets: List[Tuple[str, str]] = []
+                declared_total = 0
+                for idx, info in enumerate(infos):
+                    raw_name = str(getattr(info, "filename", "") or "")
+                    if not raw_name or "\x00" in raw_name or os.path.isabs(raw_name):
+                        raise ValueError(f"Unsafe path inside 7Z archive: {raw_name[:80]}")
+                    norm_parts = raw_name.replace("\\", "/").split("/")
+                    if any(p == ".." for p in norm_parts):
+                        raise ValueError(f"Path traversal blocked inside 7Z archive: {raw_name[:80]}")
+                    candidate_path = os.path.join(dest, raw_name)
+                    if not self._is_within_dir(dest, candidate_path):
+                        raise ValueError(f"Path traversal blocked inside 7Z archive: {raw_name[:80]}")
+
+                    uncompressed = int(getattr(info, "uncompressed", 0) or 0)
+                    compressed = int(getattr(info, "compressed", 0) or 0)
+                    if uncompressed > MAX_ARCHIVE_MEMBER_SIZE:
+                        raise ValueError(f"7Z member exceeds 128 MB limit: {raw_name[:80]}")
+                    if compressed > 0 and uncompressed / compressed > MAX_ARCHIVE_RATIO:
+                        raise ValueError(f"Suspicious 7Z compression ratio detected: {raw_name[:80]}")
+                    declared_total += uncompressed
+                    if declared_total > MAX_ARCHIVE_TOTAL_SIZE:
+                        raise ValueError("Expanded 7Z archive exceeds 512 MB safety limit")
+                    safe_targets.append((raw_name, self._sanitize_rel_path(raw_name, idx)))
+
+                if declared_total / archive_disk_size > MAX_ARCHIVE_RATIO and declared_total > 10 * 1024 * 1024:
+                    raise ValueError("Suspicious overall 7Z compression ratio detected")
+
+                if not safe_targets:
+                    return [], "7Z"
+
+                z.extract(path=dest, targets=[raw_name for raw_name, _ in safe_targets])
+                for raw_name, rel in safe_targets:
+                    full = os.path.join(dest, raw_name)
+                    if os.path.islink(full) or not os.path.isfile(full) or not self._is_within_dir(dest, full):
+                        continue
+                    sz = os.path.getsize(full)
+                    total_size += sz
+                    if sz > MAX_ARCHIVE_MEMBER_SIZE or total_size > MAX_ARCHIVE_TOTAL_SIZE:
+                        raise ValueError("Extracted 7Z payload exceeded safety limits")
+                    extracted.append((full, rel, sz))
             return extracted, "7Z"
 
         if path.lower().endswith(".rar"):
@@ -2705,13 +3032,33 @@ class VirusTotalChecker(loader.Module):
                 if len(infos) > max_files:
                     raise ValueError(f"Archive contains too many files ({len(infos)} > {max_files})")
                 for idx, info in enumerate(infos):
-                    if info.file_size > MAX_ARCHIVE_MEMBER_SIZE or (total_size := total_size + info.file_size) > MAX_ARCHIVE_TOTAL_SIZE:
-                        raise ValueError("Expanded RAR archive exceeds safety limits")
+                    is_sym = (
+                        info.is_symlink()
+                        if hasattr(info, "is_symlink") and callable(info.is_symlink)
+                        else ((getattr(info, "mode", 0) & 0o170000) == 0o120000)
+                    )
+                    if is_sym:
+                        continue
+                    if info.file_size > MAX_ARCHIVE_MEMBER_SIZE:
+                        raise ValueError(f"RAR member exceeds 128 MB limit: {info.filename[:80]}")
+                    comp_sz = int(getattr(info, "compress_size", 0) or 0)
+                    if comp_sz > 0 and info.file_size / comp_sz > MAX_ARCHIVE_RATIO:
+                        raise ValueError(f"Suspicious RAR compression ratio detected: {info.filename[:80]}")
+                    if total_size + info.file_size > MAX_ARCHIVE_TOTAL_SIZE:
+                        raise ValueError("Expanded RAR archive exceeds 512 MB safety limit")
                     rel = self._sanitize_rel_path(info.filename, idx)
-                    target = os.path.join(dest, f"{idx:03d}_{os.path.basename(rel)}")
+                    target = os.path.join(dest, f"{idx:03d}_{os.path.basename(rel) or 'file'}")
                     with rf.open(info, pwd=password) as s, open(target, "wb") as d:
-                        self._copy_member_limited(s, d, min(MAX_ARCHIVE_MEMBER_SIZE, info.file_size))
-                    extracted.append((target, rel, info.file_size))
+                        written = self._copy_member_limited(
+                            s,
+                            d,
+                            min(MAX_ARCHIVE_MEMBER_SIZE, info.file_size or MAX_ARCHIVE_MEMBER_SIZE),
+                            MAX_ARCHIVE_TOTAL_SIZE - total_size,
+                        )
+                    total_size += written
+                    if total_size / archive_disk_size > MAX_ARCHIVE_RATIO and total_size > 10 * 1024 * 1024:
+                        raise ValueError("Suspicious overall RAR compression ratio detected")
+                    extracted.append((target, rel, written))
             return extracted, "RAR"
 
         raise ValueError("Unsupported archive format")
@@ -2808,6 +3155,9 @@ class VirusTotalChecker(loader.Module):
             files = [{"name": n, "size": sz, "filetype": self._get_file_type(n)} for _, n, sz in scan_items]
             agg_stats = {k: 0 for k in ("malicious", "suspicious", "harmless", "undetected", "failure", "timeout")}
             agg_threats, agg_engines = [], []
+            peak_item = None
+            peak_key = (-1.0, -1, -1)
+
             for it in results:
                 st = it["result"].get("stats", {})
                 for k in agg_stats:
@@ -2819,7 +3169,23 @@ class VirusTotalChecker(loader.Module):
                     agg_stats[k] += max(0, val)
                 agg_threats.extend((f"{it['name']} · {e}", t) for e, t in it["result"].get("threats", []))
                 agg_engines.extend((f"{it['name']} · {e}", c, v) for e, c, v in it["result"].get("engines", []))
+
+                prof = self._threat_profile(st, it["result"].get("threats", []))
+                cur_key = (
+                    prof["risk_pct"] if prof["risk_pct"] is not None else -1.0,
+                    prof["malicious"],
+                    prof["det"],
+                )
+                if cur_key > peak_key:
+                    peak_key = cur_key
+                    peak_item = it
+
             agg_engines.sort(key=lambda x: (ENGINE_SEVERITY_ORDER.get(x[1], 8), x[0].lower()))
+
+            peak_stats = peak_item["result"].get("stats", {}) if peak_item else agg_stats
+            peak_threats = peak_item["result"].get("threats", []) if peak_item else agg_threats
+            peak_file = peak_item["name"] if (peak_item and peak_threats) else None
+            peak_family = peak_item["result"].get("family") if peak_item else None
 
             return {
                 "archive_name": archive_name,
@@ -2833,6 +3199,10 @@ class VirusTotalChecker(loader.Module):
                 "stats": agg_stats,
                 "threats": agg_threats,
                 "engines": agg_engines,
+                "peak_stats": peak_stats,
+                "peak_threats": peak_threats,
+                "peak_file": peak_file,
+                "peak_family": peak_family,
                 "total": total,
                 "allow_upload": allow_upload,
             }
@@ -2883,7 +3253,7 @@ class VirusTotalChecker(loader.Module):
                     f"({html.escape(str(it['filetype']))} · {self._format_size(it['size'])}) — {verdict}"
                 )
             return (
-                f"📂 <b>{'СОДЕРЖИМОЕ АРХИВА' if ru else 'ARCHIVE CONTENTS'}:</b> {html.escape(str(rep['archive_name']))}\n"
+                f"📂 <b>{'СОДЕРЖИМОЕ АРХИВА' if ru else 'ARCHIVE CONTENTS'}:</b> {html.escape(str(rep['archive_name'])[:100])}\n"
                 f"{'Всего файлов' if ru else 'Total files'}: {len(items)} · {'Страница' if ru else 'Page'} {page + 1}/{pages}\n\n"
                 + self._q("\n".join(rows) or "—", True)
             )
@@ -2898,11 +3268,13 @@ class VirusTotalChecker(loader.Module):
             return hdr + "\n\n" + self._q("\n".join(rows), True)
 
         st = rep.get("stats", {})
+        peak_stats = rep.get("peak_stats") or st
+        peak_threats = rep.get("peak_threats") if rep.get("peak_stats") is not None else rep.get("threats", [])
         blocks = [
             f"🛡️ <b>{'ОТЧЁТ АНАЛИЗА АРХИВА' if ru else 'ARCHIVE ANALYSIS REPORT'}</b>\n\n"
-            f"📦 <b>{'Имя архива' if ru else 'Archive name'}:</b> {html.escape(str(rep['archive_name']))}\n"
+            f"📦 <b>{'Имя архива' if ru else 'Archive name'}:</b> {html.escape(str(rep['archive_name'])[:100])}\n"
             f"📁 <b>{'Количество файлов' if ru else 'Total files'}:</b> {rep['total']} ({html.escape(str(rep['archive_type']))})\n"
-            f"🧾 <b>{'Обнаруженные форматы' if ru else 'Detected formats'}:</b> {', '.join(html.escape(x) for x in rep.get('formats', [])) or '—'}\n"
+            f"🧾 <b>{'Обнаруженные форматы' if ru else 'Detected formats'}:</b> {', '.join(html.escape(x) for x in rep.get('formats', []))[:180] or '—'}\n"
             f"✅ <b>{'Успешно проверено' if ru else 'Successfully scanned'}:</b> {len(scanned)} · "
             f"⚠️ <b>{'Ошибок и пропусков' if ru else 'Errors and skipped'}:</b> {len(errors)}",
             self._(
@@ -2914,7 +3286,12 @@ class VirusTotalChecker(loader.Module):
                 failure=st.get("failure", 0),
                 timeout=st.get("timeout", 0),
             ),
-            self._render_risk_summary(st, rep.get("threats", []), {"type": "archive"}),
+            self._render_risk_summary(
+                peak_stats,
+                peak_threats,
+                {"type": "archive", "family": rep.get("peak_family")},
+                peak_source=rep.get("peak_file"),
+            ),
         ]
         if not rep.get("allow_upload") and errors:
             blocks.append(
@@ -2932,9 +3309,12 @@ class VirusTotalChecker(loader.Module):
             else:
                 blocks.append(self._("no_detections"))
         fmode = state.get("filter_mode", "detections" if rep.get("threats") else "all")
-        if etxt := self._render_engine_list(self._filtered_engines(rep, fmode), int(state.get("detection_page", 1)), fmode):
-            blocks.append(etxt)
-        return "\n\n".join(blocks)
+        return self._assemble_report_with_engines(
+            blocks,
+            self._filtered_engines(rep, fmode),
+            int(state.get("detection_page", 1)),
+            fmode,
+        )
 
     def _archive_markup(self, state_key: str):
         state = self._inline_get(state_key)
@@ -3166,11 +3546,12 @@ class VirusTotalChecker(loader.Module):
                     self._("uploading", filename=html.escape(entry["filename"][:80]), size=entry["size_fmt"]),
                     reply_markup=cancel_kb,
                 )
+                # force=False: файл уже проверен и отсутствует в VT, нужно именно загрузить его
                 res = await self._scan_file(
                     entry["sha256"],
                     filepath=entry["tmpfile"],
                     filename=entry["filename"],
-                    force=entry.get("force", False),
+                    force=False,
                     allow_upload=True,
                 )
                 if isinstance(res, dict) and res.get("error"):
@@ -3464,9 +3845,10 @@ class VirusTotalChecker(loader.Module):
         if not reply or not getattr(reply, "document", None):
             return await utils.answer(msg, self._("no_input"))
         status = await utils.answer(msg, self._("downloading"))
+        tmpdir = tempfile.mkdtemp(prefix="vt_dl_")
         tmpfile = None
         try:
-            tmpfile = await self.client.download_media(reply, tempfile.gettempdir())
+            tmpfile = await self.client.download_media(reply, tmpdir)
             if not tmpfile or not os.path.exists(tmpfile):
                 return await self._safe_edit_message(status, msg, self._("download_error", error="unknown"))
             fname = next((a.file_name for a in (getattr(reply.document, "attributes", []) or []) if getattr(a, "file_name", None)), "unknown")
@@ -3482,11 +3864,7 @@ class VirusTotalChecker(loader.Module):
         except Exception as exc:
             await self._safe_edit_message(status, msg, f"❌ <code>{html.escape(str(exc)[:250])}</code>")
         finally:
-            if tmpfile and os.path.exists(tmpfile):
-                try:
-                    os.remove(tmpfile)
-                except OSError:
-                    pass
+            self._cleanup_temp_path(tmpfile, tmpdir)
 
     @loader.command()
     async def vthistorycmd(self, msg):
@@ -3497,7 +3875,7 @@ class VirusTotalChecker(loader.Module):
         hdr = self._("history_title") + (f" · 🔍 <code>{html.escape(q)}</code>" if q else "")
         txt = hdr + "\n\n" + (self._("history_list_hint") if self._filtered_history(q, False) else self._("history_empty_filter"))
         if hasattr(self, "inline") and hasattr(self.inline, "form"):
-            return await self.inline.form(text=txt, message=msg, reply_markup=self._history_list_markup(1, q, False), disable_security=True)
+            return await self.inline.form(text=txt, message=msg, reply_markup=self._history_list_markup(1, q, False))
         await utils.answer(msg, txt)
 
     @loader.command()
@@ -3569,7 +3947,6 @@ class VirusTotalChecker(loader.Module):
                     text=f"📦 <b>{'Пакетный анализ индикаторов' if ru else 'Batch Indicator Analysis'}:</b> 0 / {len(targets)}...",
                     message=msg,
                     reply_markup=cancel_kb,
-                    disable_security=True,
                 )
             except Exception:
                 editable = None
@@ -3644,7 +4021,7 @@ class VirusTotalChecker(loader.Module):
         if not self.api_key:
             return await utils.answer(msg, self._("config_missing"))
         self._cleanup_expired_pending()
-        tmpfile, keep_tmpfile = None, False
+        tmpdir, tmpfile, keep_tmp = None, None, False
 
         try:
             force, unpack_flag, clean_args = self._parse_flags(utils.get_args_raw(msg))
@@ -3662,8 +4039,9 @@ class VirusTotalChecker(loader.Module):
             if reply and getattr(reply, "document", None):
                 password = clean_args.split(maxsplit=1)[0][:256] if clean_args else None
                 status = await utils.answer(msg, self._("downloading"))
+                tmpdir = tempfile.mkdtemp(prefix="vt_dl_")
                 try:
-                    tmpfile = await self.client.download_media(reply, tempfile.gettempdir())
+                    tmpfile = await self.client.download_media(reply, tmpdir)
                 except Exception as exc:
                     return await self._safe_edit_message(status, msg, self._("download_error", error=html.escape(str(exc)[:120])))
                 if not tmpfile or not os.path.exists(tmpfile):
@@ -3683,6 +4061,7 @@ class VirusTotalChecker(loader.Module):
                     pkey = "pend_" + hashlib.md5(f"{time.time()}:{sha256}".encode()).hexdigest()[:14]
                     self._pending_files[pkey] = {
                         "created_at": time.time(),
+                        "tmpdir": tmpdir,
                         "tmpfile": tmpfile,
                         "filename": fname,
                         "size_fmt": size_fmt,
@@ -3693,7 +4072,7 @@ class VirusTotalChecker(loader.Module):
                         "force": force,
                         "chat_id": getattr(msg, "chat_id", None),
                     }
-                    keep_tmpfile = True
+                    keep_tmp = True
                     if unpack_flag or password or self.config["auto_unpack_archives"]:
                         await self._safe_delete(status, keep=msg)
                         if hasattr(self, "inline") and hasattr(self.inline, "form"):
@@ -3701,7 +4080,6 @@ class VirusTotalChecker(loader.Module):
                                 text="📦 <b>Статус:</b> инициализация анализа архива..." if self.lang == "ru" else "📦 <b>Status:</b> initializing archive analysis...",
                                 message=msg,
                                 reply_markup=[[{"text": self._("btn_delete"), "callback": self._cb_delete, "args": (pkey,)}]],
-                                disable_security=True,
                             )
                             self._start_archive_unpack(fmsg, pkey)
                         else:
@@ -3725,10 +4103,9 @@ class VirusTotalChecker(loader.Module):
                                 [{"text": self._("btn_archive_unpack"), "callback": self._cb_archive_choice, "args": (pkey, "unpack")}],
                                 [{"text": self._("btn_delete"), "callback": self._cb_delete, "args": (pkey,)}],
                             ],
-                            disable_security=True,
                         )
                     self._cleanup_pending(pkey)
-                    keep_tmpfile = False
+                    keep_tmp = False
 
                 allow_up = bool(self.config["auto_upload"])
                 status = await self._safe_edit_message(
@@ -3748,6 +4125,7 @@ class VirusTotalChecker(loader.Module):
                     pkey = "up_" + hashlib.md5(f"{time.time()}:{sha256}".encode()).hexdigest()[:14]
                     self._pending_files[pkey] = {
                         "created_at": time.time(),
+                        "tmpdir": tmpdir,
                         "tmpfile": tmpfile,
                         "filename": fname,
                         "size_fmt": size_fmt,
@@ -3757,7 +4135,7 @@ class VirusTotalChecker(loader.Module):
                         "force": force,
                         "chat_id": getattr(msg, "chat_id", None),
                     }
-                    keep_tmpfile = True
+                    keep_tmp = True
                     prompt = self._("upload_prompt", filename=html.escape(fname[:100]), size=size_fmt, sha256=sha256, triage=self._render_triage_block(triage))
                     await self._safe_delete(status, keep=msg)
                     if hasattr(self, "inline") and hasattr(self.inline, "form"):
@@ -3768,7 +4146,6 @@ class VirusTotalChecker(loader.Module):
                                 [{"text": self._("btn_upload_confirm"), "callback": self._cb_confirm_upload, "args": (pkey,)}],
                                 [{"text": self._("btn_delete"), "callback": self._cb_delete, "args": (pkey,)}],
                             ],
-                            disable_security=True,
                         )
                     self._cleanup_pending(pkey)
                     return await utils.answer(msg, prompt)
@@ -3801,8 +4178,5 @@ class VirusTotalChecker(loader.Module):
                 self._format_api_error({"error": "internal", "api_code": type(exc).__name__, "api_message": str(exc)[:350]}),
             )
         finally:
-            if not keep_tmpfile and tmpfile and os.path.exists(tmpfile):
-                try:
-                    os.remove(tmpfile)
-                except OSError:
-                    pass
+            if not keep_tmp:
+                self._cleanup_temp_path(tmpfile, tmpdir)
