@@ -327,6 +327,150 @@ class _SteamBadgesHTMLParser(HTMLParser):
             self._cur["progress"].append(data)
 
 
+class _SteamAchievementsHTMLParser(HTMLParser):
+    """Стековый HTML-парсер витрины достижений Steam Community (/stats/{appid}/achievements/)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.achievements: list[dict] = []
+        self._stack: list[tuple[str, set[str]]] = []
+        self._cur: dict | None = None
+        self._row_level: int | None = None
+        self._txt_level: int | None = None
+        self._h3_level: int | None = None
+        self._h5_level: int | None = None
+        self._pct_level: int | None = None
+
+    @staticmethod
+    def _extract_icon_stem(src: str) -> str:
+        if not src:
+            return ""
+        clean = src.split("?", 1)[0].rstrip("/")
+        fname = clean.rsplit("/", 1)[-1]
+        stem = fname.rsplit(".", 1)[0] if "." in fname else fname
+        return re.sub(r"[^a-zA-Z0-9_]+", "", stem).lower()
+
+    @staticmethod
+    def _parse_percent(raw: str) -> float | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        if "<" in s and "0.1" in s.replace(",", "."):
+            return 0.05
+        m = re.search(r"(\d+(?:[.,]\d+)?)", s)
+        if not m:
+            return None
+        try:
+            return float(m.group(1).replace(",", "."))
+        except ValueError:
+            return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        tag = tag.lower()
+        attrs_dict = dict(attrs)
+        classes = set((attrs_dict.get("class") or "").split())
+
+        if tag in HTML_VOID_TAGS:
+            if self._cur is not None:
+                if tag == "img" and not self._cur["icon_stem"]:
+                    src = (attrs_dict.get("src") or "").strip()
+                    if src and ("apps/" in src or "images/" in src):
+                        self._cur["icon_stem"] = self._extract_icon_stem(src)
+                elif tag == "br" and self._txt_level is not None and self._h3_level is None and self._h5_level is None:
+                    self._cur["fallback_txt"].append("\n")
+            return
+
+        self._stack.append((tag, classes))
+        level = len(self._stack)
+
+        if self._row_level is None and ("achieveRow" in classes or "achieveTxtHolder" in classes):
+            self._row_level = level
+            self._cur = {
+                "title": [],
+                "desc": [],
+                "pct": [],
+                "fallback_txt": [],
+                "icon_stem": "",
+            }
+            return
+
+        if self._cur is None:
+            return
+
+        if self._pct_level is None and "achievePercent" in classes:
+            self._pct_level = level
+        elif self._txt_level is None and "achieveTxt" in classes:
+            self._txt_level = level
+        elif self._txt_level is not None or self._row_level is not None:
+            if self._h3_level is None and tag == "h3":
+                self._h3_level = level
+            elif self._h5_level is None and tag == "h5":
+                self._h5_level = level
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if tag in HTML_VOID_TAGS or not self._stack:
+            return
+        pop_idx = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                pop_idx = i
+                break
+        if pop_idx is None:
+            return
+
+        while len(self._stack) > pop_idx:
+            cur_level = len(self._stack)
+            self._stack.pop()
+            if self._h3_level == cur_level:
+                self._h3_level = None
+            if self._h5_level == cur_level:
+                self._h5_level = None
+            if self._txt_level == cur_level:
+                self._txt_level = None
+            if self._pct_level == cur_level:
+                self._pct_level = None
+            if self._row_level == cur_level:
+                self._row_level = None
+                if self._cur is not None:
+                    title = re.sub(r"\s+", " ", "".join(self._cur["title"])).strip()
+                    desc = re.sub(r"\s+", " ", "".join(self._cur["desc"])).strip()
+                    if not title:
+                        fb_lines = [
+                            re.sub(r"\s+", " ", ln).strip()
+                            for ln in "".join(self._cur["fallback_txt"]).splitlines()
+                            if ln.strip()
+                        ]
+                        if fb_lines:
+                            title = fb_lines[0]
+                            if len(fb_lines) > 1 and not desc:
+                                desc = fb_lines[1]
+                    pct_val = self._parse_percent("".join(self._cur["pct"]))
+                    if title:
+                        self.achievements.append(
+                            {
+                                "display_name": title,
+                                "description": desc,
+                                "percent": pct_val,
+                                "icon_stem": self._cur["icon_stem"],
+                                "order": len(self.achievements),
+                            }
+                        )
+                self._cur = None
+
+    def handle_data(self, data: str):
+        if self._cur is None:
+            return
+        if self._pct_level is not None:
+            self._cur["pct"].append(data)
+        elif self._h3_level is not None:
+            self._cur["title"].append(data)
+        elif self._h5_level is not None:
+            self._cur["desc"].append(data)
+        elif self._txt_level is not None:
+            self._cur["fallback_txt"].append(data)
+
+
 class _A2SUDPProtocol(asyncio.DatagramProtocol):
     """Асинхронный UDP-протокол для прямых A2S_INFO / A2S_PLAYER запросов к серверам Valve Source/Steam."""
 
@@ -841,6 +985,7 @@ class SteamMod(loader.Module):
         as_json: bool = False,
         retry_429: bool = False,
         headers: dict | None = None,
+        cookies: dict | None = None,
         method: str = "GET",
         data: dict | None = None,
         max_bytes: int = 4_000_000,
@@ -853,13 +998,21 @@ class SteamMod(loader.Module):
             try:
                 req_fn = self.session.post if method == "POST" else self.session.get
                 kwargs = {"timeout": timeout, "headers": headers}
+                if cookies:
+                    kwargs["cookies"] = cookies
                 if data is not None and method == "POST":
                     kwargs["data"] = data
                 async with req_fn(url, **kwargs) as resp:
-                    if resp.status == 429 and attempt < attempts - 1:
-                        await asyncio.sleep(1.5 * (attempt + 1))
+                    if resp.status in (429, 502, 503, 504) and attempt < attempts - 1:
+                        retry_after = resp.headers.get("Retry-After", "")
+                        try:
+                            wait_sec = min(10.0, max(1.0, float(retry_after)))
+                        except (ValueError, TypeError):
+                            wait_sec = 1.5 * (attempt + 1)
+                        await asyncio.sleep(wait_sec)
                         continue
                     if resp.status != 200:
+                        logger.debug(f"HTTP {resp.status} for {self._mask_secret(url)}")
                         return None
                     raw = await resp.content.read(max_bytes + 1)
                     if len(raw) > max_bytes:
@@ -1158,151 +1311,574 @@ class SteamMod(loader.Module):
             return str(results[0]["id"])
         return None
 
-    # ================= ДИНАМИЧЕСКИЙ ПАРСИНГ ДОСТИЖЕНИЙ (СХЕМА + ЛОКАЛИЗАЦИЯ) =================
+    # ================= МНОГОУРОВНЕВЫЙ ПАРСИНГ ДОСТИЖЕНИЙ (6 ИСТОЧНИКОВ + 3 HTML-ПАРСЕРА) =================
+
+    @staticmethod
+    def _has_cyrillic(text: str) -> bool:
+        return bool(re.search(r"[а-яА-ЯёЁ]", text or ""))
+
+    @classmethod
+    def _count_cyrillic_schema(cls, smap: dict[str, dict]) -> int:
+        if not smap:
+            return 0
+        return sum(
+            1
+            for v in smap.values()
+            if isinstance(v, dict)
+            and (cls._has_cyrillic(v.get("display_name", "")) or cls._has_cyrillic(v.get("description", "")))
+        )
+
+    @staticmethod
+    def _norm_ach_key(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+    @staticmethod
+    def _strip_ach_prefix(name: str) -> str:
+        s = re.sub(r"^(?:ach_|achievement_|stat_|tf_|hl2_|cs_|portal_|l4d_|dota_|new_achievement_\d+_\d+_?)", "", (name or "").lower())
+        return re.sub(r"[^a-z0-9]", "", s)
+
+    def _parse_achievements_html_any(self, page_html: str) -> dict[str, dict]:
+        """
+        Трёхуровневый парсер HTML-страницы достижений Steam Community:
+        1) Стековый HTMLParser (_SteamAchievementsHTMLParser) — не зависит от порядка атрибутов и пробелов.
+        2) Терпимый regex-парсер по блокам achieveTxtHolder / achieveRow.
+        3) Извлечение встроенных JSON-объектов (если страница отдана в новом WebUI-формате).
+        """
+        out: dict[str, dict] = {}
+        if not page_html:
+            return out
+
+        # Парсер 1: стековый HTMLParser
+        try:
+            parser = _SteamAchievementsHTMLParser()
+            parser.feed(page_html)
+            for idx, item in enumerate(parser.achievements):
+                out[f"__idx_{idx}"] = {
+                    "apiname": "",
+                    "display_name": item["display_name"],
+                    "description": item.get("description", ""),
+                    "percent": item.get("percent"),
+                    "icon_stem": item.get("icon_stem", ""),
+                    "order": idx,
+                }
+        except Exception as e:
+            logger.debug(f"Achievements HTMLParser error: {e}")
+
+        if out:
+            return out
+
+        # Парсер 2: терпимый regex по achieveTxtHolder / achieveRow (любой порядок атрибутов)
+        blocks = re.split(r'<div\b[^>]*class=["\'][^"\']*\bachieve(?:Row|TxtHolder)\b[^"\']*["\'][^>]*>', page_html, flags=re.IGNORECASE)[1:]
+        for idx, blk in enumerate(blocks):
+            blk = blk[:3000]
+            m_title = re.search(r"<h3\b[^>]*>(.*?)</h3>", blk, re.DOTALL | re.IGNORECASE)
+            if not m_title:
+                m_title = re.search(r'class=["\'][^"\']*\bachieveTxt\b[^"\']*["\'][^>]*>.*?<div[^>]*>(.*?)</div>', blk, re.DOTALL | re.IGNORECASE)
+            m_desc = re.search(r"<h5\b[^>]*>(.*?)</h5>", blk, re.DOTALL | re.IGNORECASE)
+            m_pct = re.search(r'class=["\'][^"\']*\bachievePercent\b[^"\']*["\'][^>]*>\s*([^<]+)<', blk, re.IGNORECASE)
+            m_img = re.search(r'<img\b[^>]*src=["\']([^"\']+/(?:apps|images)/[^"\']+)["\']', blk, re.IGNORECASE)
+            if m_title:
+                dname = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m_title.group(1)))).strip()
+                desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m_desc.group(1)))).strip() if m_desc else ""
+                pct_val = _SteamAchievementsHTMLParser._parse_percent(m_pct.group(1)) if m_pct else None
+                icon_stem = _SteamAchievementsHTMLParser._extract_icon_stem(m_img.group(1)) if m_img else ""
+                if dname:
+                    out[f"__idx_{idx}"] = {
+                        "apiname": "",
+                        "display_name": dname,
+                        "description": desc,
+                        "percent": pct_val,
+                        "icon_stem": icon_stem,
+                        "order": idx,
+                    }
+
+        if out:
+            return out
+
+        # Парсер 3: поиск встроенных JSON-данных достижений в HTML-атрибутах / скриптах
+        for pat in (
+            r'data-achievements=["\']([^"\']+)["\']',
+            r'data-rgachievements=["\']([^"\']+)["\']',
+            r'g_rgAchievements\s*=\s*(\[.*?\]);',
+        ):
+            m_j = re.search(pat, page_html, re.DOTALL | re.IGNORECASE)
+            if not m_j:
+                continue
+            try:
+                parsed = json.loads(html.unescape(m_j.group(1)))
+                arr = parsed.get("achievements", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                for idx, a in enumerate(arr):
+                    if not isinstance(a, dict):
+                        continue
+                    apiname = (a.get("internal_name") or a.get("name") or a.get("apiName") or "").strip()
+                    dname = (a.get("localized_name") or a.get("displayName") or a.get("title") or "").strip()
+                    desc = (a.get("localized_desc") or a.get("description") or "").strip()
+                    pct_val = _SteamAchievementsHTMLParser._parse_percent(str(a.get("player_percent_unlocked") or a.get("percent") or ""))
+                    if dname:
+                        k = apiname.lower() if apiname else f"__idx_{idx}"
+                        out[k] = {
+                            "apiname": apiname,
+                            "display_name": dname,
+                            "description": desc,
+                            "percent": pct_val,
+                            "icon_stem": "",
+                            "order": idx,
+                        }
+                if out:
+                    break
+            except Exception:
+                continue
+
+        return out
+
+    async def _fetch_ach_html(self, appid: str, lang: str) -> dict[str, dict]:
+        """Загружает и парсит официальную витрину достижений Steam Community (с учётом редиректов и cookie языка)."""
+        req_headers = {
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.6" if lang == "russian" else "en-US,en;q=0.9",
+        }
+        req_cookies = {"Steam_Language": lang}
+
+        urls = [
+            f"https://steamcommunity.com/stats/{appid}/achievements/?l={lang}",
+            f"https://steamcommunity.com/stats/{appid}/achievements/?l={lang}&tab=achievements",
+        ]
+        for url in urls:
+            page_html = await self._fetch(
+                url,
+                retry_429=True,
+                headers=req_headers,
+                cookies=req_cookies,
+                max_bytes=8_000_000,
+            )
+            if not page_html:
+                continue
+            parsed = self._parse_achievements_html_any(page_html)
+            if parsed:
+                return parsed
+            # Если Steam перенаправил на канонический slug (напр. /stats/TF2/achievements), пробуем канонический URL с ?l={lang}
+            m_canon = re.search(r'steamcommunity\.com/stats/([a-zA-Z0-9_-]+)/achievements', page_html)
+            if m_canon and m_canon.group(1) != str(appid):
+                slug = m_canon.group(1)
+                slug_html = await self._fetch(
+                    f"https://steamcommunity.com/stats/{slug}/achievements/?l={lang}",
+                    retry_429=True,
+                    headers=req_headers,
+                    cookies=req_cookies,
+                    max_bytes=8_000_000,
+                )
+                if slug_html:
+                    parsed_slug = self._parse_achievements_html_any(slug_html)
+                    if parsed_slug:
+                        return parsed_slug
+        return {}
+
+    async def _fetch_ach_schema_api(self, appid: str, lang: str, version: str = "v2") -> dict[str, dict]:
+        """Получает схему достижений через официальный ISteamUserStats/GetSchemaForGame/{v2|v1}."""
+        api_key = self.config["steam_api_key"]
+        if not api_key:
+            return {}
+
+        lang_variants = [lang]
+        if lang == "russian":
+            lang_variants.append("ru")
+        elif lang == "english":
+            lang_variants.append("en")
+            lang_variants.append("")
+
+        best: dict[str, dict] = {}
+        best_cyr = -1
+        for l_code in lang_variants:
+            l_part = f"&l={l_code}" if l_code else ""
+            data = await self._fetch(
+                f"https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/{version}/"
+                f"?key={api_key}&appid={appid}{l_part}&format=json",
+                as_json=True,
+                retry_429=True,
+                max_bytes=8_000_000,
+            )
+            achs = (
+                (data or {})
+                .get("game", {})
+                .get("availableGameStats", {})
+                .get("achievements", [])
+            )
+            if not isinstance(achs, list) or not achs:
+                continue
+            cur_map: dict[str, dict] = {}
+            for idx, a in enumerate(achs):
+                if not isinstance(a, dict):
+                    continue
+                apiname = (a.get("name") or "").strip()
+                dname = (a.get("displayName") or "").strip()
+                desc = (a.get("description") or "").strip()
+                icon_stem = _SteamAchievementsHTMLParser._extract_icon_stem(a.get("icon") or "")
+                if apiname and dname:
+                    cur_map[apiname.lower()] = {
+                        "apiname": apiname,
+                        "display_name": dname,
+                        "description": desc,
+                        "percent": None,
+                        "icon_stem": icon_stem,
+                        "order": idx,
+                    }
+            if cur_map:
+                cyr = self._count_cyrillic_schema(cur_map)
+                if cyr > best_cyr:
+                    best = cur_map
+                    best_cyr = cyr
+                if lang == "russian" and cyr > 0:
+                    return best
+                if lang != "russian":
+                    return best
+        return best
+
+    async def _fetch_ach_player_service_api(self, appid: str, lang: str) -> dict[str, dict]:
+        """Получает схему достижений через IPlayerService/GetGameAchievements/v1 (query + input_json)."""
+        api_key = self.config["steam_api_key"]
+        urls: list[str] = []
+        inp_json = quote(json.dumps({"appid": int(appid), "language": lang}, separators=(",", ":"))) if str(appid).isdigit() else ""
+
+        if api_key:
+            urls.append(
+                f"https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/"
+                f"?key={api_key}&appid={appid}&language={lang}"
+            )
+            if inp_json:
+                urls.append(
+                    f"https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/"
+                    f"?key={api_key}&input_json={inp_json}"
+                )
+        urls.append(
+            f"https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/"
+            f"?appid={appid}&language={lang}"
+        )
+        if inp_json:
+            urls.append(
+                f"https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/"
+                f"?input_json={inp_json}"
+            )
+
+        for url in urls:
+            data = await self._fetch(url, as_json=True, retry_429=True, max_bytes=8_000_000)
+            achs = (data or {}).get("response", {}).get("achievements", [])
+            if not isinstance(achs, list) or not achs:
+                continue
+            out: dict[str, dict] = {}
+            for idx, a in enumerate(achs):
+                if not isinstance(a, dict):
+                    continue
+                apiname = (a.get("internal_name") or a.get("name") or "").strip()
+                dname = (a.get("localized_name") or a.get("displayName") or "").strip()
+                desc = (a.get("localized_desc") or a.get("description") or "").strip()
+                pct_val = _SteamAchievementsHTMLParser._parse_percent(str(a.get("player_percent_unlocked") or ""))
+                icon_stem = _SteamAchievementsHTMLParser._extract_icon_stem(a.get("icon") or "")
+                if apiname and dname:
+                    out[apiname.lower()] = {
+                        "apiname": apiname,
+                        "display_name": dname,
+                        "description": desc,
+                        "percent": pct_val,
+                        "icon_stem": icon_stem,
+                        "order": idx,
+                    }
+            if out:
+                return out
+        return {}
+
+    async def _fetch_ach_steamhunters(self, appid: str) -> dict[str, dict]:
+        """Публичное резервное зеркало официальных английских названий и описаний достижений (SteamHunters API)."""
+        data = await self._fetch(
+            f"https://steamhunters.com/api/public/apps/{appid}/achievements",
+            as_json=True,
+            max_bytes=8_000_000,
+        )
+        arr = data if isinstance(data, list) else ((data or {}).get("achievements", []) if isinstance(data, dict) else [])
+        out: dict[str, dict] = {}
+        if not isinstance(arr, list):
+            return out
+        for idx, a in enumerate(arr):
+            if not isinstance(a, dict):
+                continue
+            apiname = (a.get("apiName") or a.get("name") or "").strip()
+            dname = (a.get("name") or a.get("displayName") or "").strip()
+            if apiname and dname == apiname and a.get("displayName"):
+                dname = str(a["displayName"]).strip()
+            desc = (a.get("description") or "").strip()
+            pct_val = None
+            for pk in ("steamPercentage", "percentage", "percent"):
+                if a.get(pk) is not None:
+                    try:
+                        pct_val = float(a[pk])
+                        break
+                    except (ValueError, TypeError):
+                        pass
+            if dname:
+                k = apiname.lower() if apiname else f"__idx_{idx}"
+                out[k] = {
+                    "apiname": apiname,
+                    "display_name": dname,
+                    "description": desc,
+                    "percent": pct_val,
+                    "icon_stem": "",
+                    "order": idx,
+                }
+        return out
 
     async def _get_achievement_schema(self, appid: str) -> dict[str, dict]:
         """
-        Динамически получает человекочитаемые названия и описания достижений игры:
-        1) Через ISteamUserStats/GetSchemaForGame/v2 (если задан steam_api_key).
-        2) Через парсинг публичной страницы статистики Steam Community:
-           https://steamcommunity.com/stats/{appid}/achievements/?l=russian (работает без API-ключа).
+        6-уровневое получение официальных названий и описаний достижений Steam:
+        1) ISteamUserStats/GetSchemaForGame/v2 (russian -> ru)
+        2) Steam Community HTML витрина /stats/{appid}/achievements/?l=russian (стековый HTMLParser + regex + JSON)
+        3) IPlayerService/GetGameAchievements/v1 (russian, query + input_json)
+        4) ISteamUserStats/GetSchemaForGame/v1 (legacy russian)
+        5) Официальный английский из уровней 1–3 (если русской локализации нет или она недоступна)
+        6) Публичное зеркало SteamHunters API (официальные английские названия/описания, если все эндпоинты Valve недоступны)
         """
-        cache_key = f"ach_schema_{appid}"
-        cached = self._get_cache(cache_key, custom_ttl=86400)
+        cache_key = f"ach_schema_v4_{appid}"
+        cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
 
         async with self._get_inflight_lock(cache_key):
-            cached = self._get_cache(cache_key, custom_ttl=86400)
+            cached = self._get_cache(cache_key)
             if cached is not None:
                 return cached
 
-            schema_map: dict[str, dict] = {}
-            api_key = self.config["steam_api_key"]
-            if api_key:
-                data = await self._fetch(
-                    f"https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/"
-                    f"?key={api_key}&appid={appid}&l=russian",
-                    as_json=True,
-                )
-                achs = (
-                    (data or {})
-                    .get("game", {})
-                    .get("availableGameStats", {})
-                    .get("achievements", [])
-                )
-                for a in achs:
-                    apiname = (a.get("name") or "").strip()
-                    if apiname:
-                        schema_map[apiname] = {
-                            "display_name": (a.get("displayName") or apiname).strip(),
-                            "description": (a.get("description") or "").strip(),
-                            "icon": (a.get("icon") or "").strip(),
-                        }
+            best_schema: dict[str, dict] = {}
+            best_cyr = 0
 
-            # 100% динамический парсинг витрины достижений Steam Community (работает без API-ключа)
-            if not schema_map:
-                page_html = await self._fetch(
-                    f"https://steamcommunity.com/stats/{appid}/achievements/?l=russian"
-                )
-                if page_html:
-                    # Разбиваем по открывающему тегу achieveRow, чтобы не зависеть от закрывающего clear:both
-                    chunks = re.split(r'<div\s+class="achieveRow[^"]*">', page_html)[1:]
-                    for idx, row in enumerate(chunks):
-                        # Ограничиваем фрагмент до следующего крупного блока
-                        row = row[:2500]
-                        m_title = re.search(r"<h3[^>]*>(.*?)</h3>", row, re.DOTALL | re.IGNORECASE)
-                        m_desc = re.search(r"<h5[^>]*>(.*?)</h5>", row, re.DOTALL | re.IGNORECASE)
-                        m_pct = re.search(r'class="achievePercent"[^>]*>\s*([\d.,]+)\s*%', row, re.IGNORECASE)
-                        if m_title:
-                            dname = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m_title.group(1)))).strip()
-                            desc = ""
-                            if m_desc:
-                                desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m_desc.group(1)))).strip()
-                            pct_val = None
-                            if m_pct:
-                                try:
-                                    pct_val = float(m_pct.group(1).replace(",", "."))
-                                except ValueError:
-                                    pct_val = None
-                            if dname:
-                                schema_map[f"__idx_{idx}"] = {
-                                    "display_name": dname,
-                                    "description": desc,
-                                    "percent": pct_val,
-                                    "order": idx,
-                                }
+            def _consider(candidate: dict[str, dict]):
+                nonlocal best_schema, best_cyr
+                if not candidate:
+                    return
+                cyr = self._count_cyrillic_schema(candidate)
+                if not best_schema or cyr > best_cyr or (cyr == best_cyr and len(candidate) > len(best_schema)):
+                    best_schema = candidate
+                    best_cyr = cyr
 
-            if schema_map:
-                self._set_cache(cache_key, schema_map, ttl=86400)
-            return schema_map
+            # --- ЭТАП A: Поиск официальной русской локализации ---
+            # Параллельно опрашиваем GetSchemaForGame/v2 (если есть ключ) и HTML-витрину сообщества
+            t_api_ru = self._fetch_ach_schema_api(appid, "russian", "v2")
+            t_html_ru = self._fetch_ach_html(appid, "russian")
+            s_api_ru, s_html_ru = await asyncio.gather(t_api_ru, t_html_ru)
+
+            _consider(s_api_ru)
+            _consider(s_html_ru)
+
+            # Если оба вернули данные, но у API отсутствуют описания скрытых достижений, дополняем из HTML по совпадению названия/иконки
+            if s_api_ru and s_html_ru and best_schema is s_api_ru:
+                html_by_title = {v["display_name"].lower(): v for v in s_html_ru.values() if v.get("display_name")}
+                html_by_stem = {v["icon_stem"]: v for v in s_html_ru.values() if v.get("icon_stem")}
+                for v in best_schema.values():
+                    if not v.get("description"):
+                        h_match = html_by_title.get(v["display_name"].lower()) or (
+                            html_by_stem.get(v["icon_stem"]) if v.get("icon_stem") else None
+                        )
+                        if h_match and h_match.get("description"):
+                            v["description"] = h_match["description"]
+
+            # Уровень 3: IPlayerService/GetGameAchievements/v1 (если кириллицы ещё нет)
+            if best_cyr == 0:
+                s_ps_ru = await self._fetch_ach_player_service_api(appid, "russian")
+                _consider(s_ps_ru)
+
+            # Уровень 4: Legacy GetSchemaForGame/v1 (если кириллицы ещё нет)
+            if best_cyr == 0 and self.config["steam_api_key"]:
+                s_v1_ru = await self._fetch_ach_schema_api(appid, "russian", "v1")
+                _consider(s_v1_ru)
+
+            # --- ЭТАП B: Если русские источники вообще ничего не вернули, берём официальный английский ---
+            if not best_schema:
+                en_api, en_html = await asyncio.gather(
+                    self._fetch_ach_schema_api(appid, "english", "v2"),
+                    self._fetch_ach_html(appid, "english"),
+                )
+                _consider(en_api)
+                _consider(en_html)
+
+            if not best_schema:
+                _consider(await self._fetch_ach_player_service_api(appid, "english"))
+
+            # --- ЭТАП C: Публичное зеркало SteamHunters (чистый английский, если Valve недоступен) ---
+            if not best_schema:
+                _consider(await self._fetch_ach_steamhunters(appid))
+
+            # Умное кэширование: русский кэшируем на 24ч, только английский — на 1ч, пустое — не кэшируем вовсе
+            if best_schema:
+                ttl = 86400 if best_cyr > 0 else 3600
+                self._set_cache(cache_key, best_schema, ttl=ttl)
+            return best_schema
 
     def _humanize_ach_code(self, apiname: str) -> str:
-        """Резервное форматирование системного кода, если схема недоступна."""
+        """Резервное форматирование системного кода, если все схемы недоступны."""
         cleaned = re.sub(r"^(?:ACH_|ACHIEVEMENT_|STAT_|NEW_ACHIEVEMENT_\d+_\d+_?)", "", apiname, flags=re.IGNORECASE)
         cleaned = cleaned.replace("_", " ").strip()
         return cleaned.title() if cleaned else apiname
 
+    def _lookup_ach_meta(self, apiname: str, schema_map: dict[str, dict], indexes: dict[str, dict]) -> dict | None:
+        if not apiname or not schema_map:
+            return None
+        low = apiname.lower()
+        if low in schema_map:
+            return schema_map[low]
+        nk = self._norm_ach_key(low)
+        if nk and nk in indexes["norm"]:
+            return indexes["norm"][nk]
+        if nk and nk in indexes["icon"]:
+            return indexes["icon"][nk]
+        sk = self._strip_ach_prefix(low)
+        if sk and sk in indexes["stripped"]:
+            return indexes["stripped"][sk]
+        return None
+
+    def _build_schema_indexes(self, schema_map: dict[str, dict]) -> dict[str, dict]:
+        norm_idx: dict[str, dict] = {}
+        icon_idx: dict[str, dict] = {}
+        stripped_idx: dict[str, dict] = {}
+        for k, v in schema_map.items():
+            if not isinstance(v, dict):
+                continue
+            if not k.startswith("__idx_"):
+                nk = self._norm_ach_key(k)
+                if nk and nk not in norm_idx:
+                    norm_idx[nk] = v
+                sk = self._strip_ach_prefix(k)
+                if sk and sk not in stripped_idx:
+                    stripped_idx[sk] = v
+            stem = v.get("icon_stem") or ""
+            if stem:
+                n_stem = self._norm_ach_key(stem)
+                if n_stem and n_stem not in icon_idx:
+                    icon_idx[n_stem] = v
+                s_stem = self._strip_ach_prefix(stem)
+                if s_stem and s_stem not in stripped_idx:
+                    stripped_idx[s_stem] = v
+        return {"norm": norm_idx, "icon": icon_idx, "stripped": stripped_idx}
+
     async def _get_enriched_global_achievements(self, appid: str) -> list[dict]:
-        """Возвращает глобальные достижения с человекочитаемыми названиями и описаниями."""
+        """Возвращает глобальные достижения с официальными русскими (или английскими, если перевода нет) названиями и описаниями."""
+        enriched_cache_key = f"ach_enriched_v4_{appid}"
+        cached = self._get_cache(enriched_cache_key)
+        if cached is not None:
+            return cached
+
         glob_task = self._fetch(
             f"https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}",
             as_json=True,
+            retry_429=True,
+            max_bytes=8_000_000,
         )
         schema_task = self._get_achievement_schema(appid)
         glob_res, schema_map = await asyncio.gather(glob_task, schema_task)
 
         raw_achs = (glob_res or {}).get("achievementpercentages", {}).get("achievements", [])
-        if not raw_achs:
-            # Если API глобальных процентов пуст, но спарсили HTML-витрину достижений
-            html_entries = [v for k, v in schema_map.items() if k.startswith("__idx_") and v.get("percent") is not None]
-            html_entries.sort(key=lambda x: x["percent"])
-            return [
-                {
-                    "apiname": "",
-                    "name": e["display_name"],
-                    "description": e.get("description", ""),
-                    "percent": e["percent"],
-                }
-                for e in html_entries
-            ]
 
-        # Если парсили HTML-витрину (без API-ключа), берём локализованные названия и описания прямо из неё,
-        # так как порядок достижений в GetGlobalAchievementPercentagesForApp не совпадает с порядком на странице Steam!
+        def _finalize(items: list[dict], has_real_names: bool) -> list[dict]:
+            if items and has_real_names:
+                has_ru = any(self._has_cyrillic(x.get("name", "")) or self._has_cyrillic(x.get("description", "")) for x in items)
+                self._set_cache(enriched_cache_key, items, ttl=86400 if has_ru else 3600)
+            return items
+
+        # Ветка 1: схема получена из HTML-витрины (__idx_...) и содержит проценты
         html_entries = [v for k, v in schema_map.items() if k.startswith("__idx_") and isinstance(v, dict)]
         if html_entries and any(e.get("percent") is not None for e in html_entries):
             html_entries.sort(key=lambda x: (x["percent"] if x.get("percent") is not None else 101.0, x.get("order", 0)))
-            return [
+            res_list = [
                 {
                     "apiname": "",
                     "name": e["display_name"],
                     "description": e.get("description", ""),
                     "percent": float(e["percent"]) if e.get("percent") is not None else 0.0,
+                    "is_raw_code": False,
                 }
                 for e in html_entries
             ]
+            return _finalize(res_list, True)
 
-        enriched = []
-        for idx, a in enumerate(raw_achs):
+        # Ветка 2: глобальные проценты не получены, но схема содержит свои проценты
+        if not raw_achs:
+            api_entries = [v for k, v in schema_map.items() if isinstance(v, dict) and v.get("display_name")]
+            if api_entries:
+                api_entries.sort(key=lambda x: (x["percent"] if x.get("percent") is not None else 101.0, x.get("order", 0)))
+                res_list = [
+                    {
+                        "apiname": e.get("apiname", ""),
+                        "name": e["display_name"],
+                        "description": e.get("description", ""),
+                        "percent": float(e["percent"]) if e.get("percent") is not None else 0.0,
+                        "is_raw_code": False,
+                    }
+                    for e in api_entries
+                ]
+                return _finalize(res_list, True)
+            return []
+
+        # Ветка 3: сопоставляем глобальные проценты со схемой по 4 индексам (exact, norm, icon_stem, stripped)
+        indexes = self._build_schema_indexes(schema_map)
+        enriched: list[dict] = []
+        matched_count = 0
+
+        for a in raw_achs:
             apiname = (a.get("name") or "").strip()
             pct = float(a.get("percent", 0))
-            meta = schema_map.get(apiname)
-            if isinstance(meta, dict):
+            meta = self._lookup_ach_meta(apiname, schema_map, indexes)
+            if isinstance(meta, dict) and meta.get("display_name"):
                 disp = meta["display_name"]
                 desc = meta.get("description", "")
+                is_raw = False
+                matched_count += 1
             else:
                 disp = self._humanize_ach_code(apiname)
                 desc = ""
+                is_raw = True
             enriched.append(
                 {
                     "apiname": apiname,
                     "name": disp,
                     "description": desc,
                     "percent": pct,
+                    "is_raw_code": is_raw,
                 }
             )
+
+        # Если совпадений мало (< 50%), пробуем напрямую схему с процентами или SteamHunters
+        if matched_count < len(raw_achs) * 0.5:
+            # Пробуем список из самой схемы, если в ней есть проценты
+            pct_entries = [
+                v for v in schema_map.values()
+                if isinstance(v, dict) and v.get("display_name") and v.get("percent") is not None
+            ]
+            if len(pct_entries) >= len(raw_achs) * 0.5:
+                pct_entries.sort(key=lambda x: (x["percent"], x.get("order", 0)))
+                res_list = [
+                    {
+                        "apiname": e.get("apiname", ""),
+                        "name": e["display_name"],
+                        "description": e.get("description", ""),
+                        "percent": float(e["percent"]),
+                        "is_raw_code": False,
+                    }
+                    for e in pct_entries
+                ]
+                return _finalize(res_list, True)
+
+            # Резервный запрос к SteamHunters для подстановки официальных английских названий вместо сырых кодов
+            sh_map = await self._fetch_ach_steamhunters(appid)
+            if sh_map:
+                sh_indexes = self._build_schema_indexes(sh_map)
+                sh_matched = 0
+                for item in enriched:
+                    if item["is_raw_code"]:
+                        m_sh = self._lookup_ach_meta(item["apiname"], sh_map, sh_indexes)
+                        if m_sh and m_sh.get("display_name"):
+                            item["name"] = m_sh["display_name"]
+                            item["description"] = m_sh.get("description", "")
+                            item["is_raw_code"] = False
+                            sh_matched += 1
+                matched_count += sh_matched
+
         enriched.sort(key=lambda x: x["percent"])
-        return enriched
+        return _finalize(enriched, matched_count > 0)
 
     # ================= ПОЛНЫЙ ДИНАМИЧЕСКИЙ ПАРСИНГ ПРОФИЛЯ =================
 
@@ -1399,7 +1975,7 @@ class SteamMod(loader.Module):
             profile["comments_total"] = int(re.sub(r"[^\d]", "", comm_cnt_m.group(1)) or 0)
 
         ban_blocks = re.findall(
-            r'<div\s+class="profile_ban">(.*?)</div>',
+            r'<div\s+class="profile_ban[^"]*">(.*?)</div>',
             html_text,
             re.DOTALL,
         )
@@ -1484,6 +2060,11 @@ class SteamMod(loader.Module):
                             f"?key={api_key}&steamid={steamid}&count=6",
                             as_json=True,
                         ),
+                        self._fetch(
+                            f"https://api.steampowered.com/ISteamUser/GetPlayerBans/v1/"
+                            f"?key={api_key}&steamids={steamid}",
+                            as_json=True,
+                        ),
                     ]
                 )
 
@@ -1530,13 +2111,18 @@ class SteamMod(loader.Module):
 
             self._parse_profile_html_extras(html_text, profile)
 
-            if api_key and len(results) >= 6:
-                summary_json, level_json, owned_json, recent_json = (
+            if api_key and len(results) >= 7:
+                summary_json, level_json, owned_json, recent_json, bans_json = (
                     results[2],
                     results[3],
                     results[4],
                     results[5],
+                    results[6],
                 )
+                ban_players = (bans_json or {}).get("players", [])
+                if ban_players and isinstance(ban_players[0], dict):
+                    profile["bans_info"] = ban_players[0]
+                    self._set_cache(f"bans_{steamid}", ban_players[0])
                 players = (summary_json or {}).get("response", {}).get("players", [])
                 if players:
                     p = players[0]
@@ -1993,141 +2579,548 @@ class SteamMod(loader.Module):
 
     async def _get_game_updates(self, appid: str) -> list[dict]:
         """
-        3-уровневый динамический парсер обновлений и патчноутов Steam:
-        1) ISteamNews/GetNewsForApp (steam_community_announcements).
-        2) ISteamNews/GetNewsForApp без фильтра feeds (включая официальные блоги вроде teamfortress.com).
-        3) Парсинг HTML-ленты новостей Steam Store (store.steampowered.com/news/app/{appid}).
+        5-уровневый динамический парсер обновлений, патчноутов и devblog-анонсов Steam:
+        1) Steam Partner Events AJAX API (store.steampowered.com/events/ajaxgetpartnereventspageable/) —
+           основной источник для Rust, CS2, Dota 2, DayZ и современных игр (event_type 12/13/14 = патчноуты и крупные обновления).
+        2) ISteamNews/GetNewsForApp/v2 с фильтром steam_community_announcements.
+        3) ISteamNews/GetNewsForApp/v2 по всем лентам новостей (включая официальные блоги разработчиков).
+        4) Официальный RSS-поток сообщества Steam (steamcommunity.com/games/{appid}/rss/).
+        5) Встроенные JSON-события со страницы store.steampowered.com/news/app/{appid}.
         """
         cache_key = f"updates_{appid}"
         cached = self._get_cache(cache_key, custom_ttl=900)
         if cached is not None:
             return cached
 
-        data = await self._fetch(
-            f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
-            f"?appid={appid}&count=30&feeds=steam_community_announcements",
-            as_json=True,
-        )
-        items = (data or {}).get("appnews", {}).get("newsitems", [])
+        async with self._get_inflight_lock(cache_key):
+            cached = self._get_cache(cache_key, custom_ttl=900)
+            if cached is not None:
+                return cached
+            return await self._fetch_game_updates_uncached(appid, cache_key)
 
-        # Фолбэк 1: запрос всех лент новостей игры (TF2 и многие игры Valve публикуют патчноуты через внешний фид)
-        if not items:
-            data_all = await self._fetch(
-                f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={appid}&count=30",
-                as_json=True,
+    async def _fetch_game_updates_uncached(self, appid: str, cache_key: str) -> list[dict]:
+        updates: list[dict] = []
+        seen_gids: set[str] = set()
+        seen_signatures: set[str] = set()
+        seen_body_fps: set[str] = set()
+
+        def _push_update(gid: str, title: str, ts: int, body: str, url_str: str) -> bool:
+            clean_t = re.sub(r"\s+", " ", html.unescape(title or "")).strip()
+            if not clean_t:
+                return False
+            date_str = self._fmt_ts(ts, "%d.%m.%Y") if ts else "N/A"
+            norm_t = re.sub(r"[^a-zа-яё0-9]+", " ", clean_t.lower()).strip()
+            sig = f"{date_str}|{norm_t}"
+
+            plain_body = re.sub(r"\[[^\]]+\]|<[^>]+>", " ", html.unescape(body or ""))
+            plain_body = re.sub(r"\s+", " ", plain_body).strip().lower()
+            body_fp = f"{date_str}|{plain_body[:140]}" if len(plain_body) >= 35 else ""
+
+            if (gid and gid in seen_gids) or sig in seen_signatures or (body_fp and body_fp in seen_body_fps):
+                return False
+
+            if gid:
+                seen_gids.add(gid)
+            seen_signatures.add(sig)
+            if body_fp:
+                seen_body_fps.add(body_fp)
+
+            updates.append(
+                {
+                    "gid": gid or str(len(updates)),
+                    "title": clean_t,
+                    "date": date_str,
+                    "timestamp": ts,
+                    "version": self._extract_version_from_text(clean_t, body),
+                    "contents": body,
+                    "url": self._safe_url(url_str),
+                }
             )
-            items = (data_all or {}).get("appnews", {}).get("newsitems", [])
+            return True
 
-        updates = []
         keywords = (
-            "patch", "update", "hotfix", "release", "build", "changelog",
-            "notes", "патч", "обновлен", "фикс", "исправлен", "верси",
+            "patch", "update", "hotfix", "release", "build", "changelog", "notes",
+            "devblog", "wipe", "season", "state of the game", "labor of love",
+            "патч", "обновлен", "фикс", "исправлен", "верси", "вайп", "сезон", "список изменений",
         )
 
-        for item in items:
-            tags = [t.lower() for t in item.get("tags", [])]
-            title = item.get("title", "").strip()
-            body = item.get("contents", "")
-            feed_name = (item.get("feedname") or "").lower()
-            is_patch = (
-                "patchnotes" in tags
-                or feed_name == "steam_community_announcements"
-                or any(k in title.lower() for k in keywords)
+        # --- УРОВЕНЬ 1: Steam Adjacent Partner Events API (работает без clan_accountid для всех игр: Terraria, Rust, CS2 и др.) ---
+        for lang_try in ("russian", "english"):
+            adj_url = (
+                f"https://store.steampowered.com/events/ajaxgetadjacentpartnerevents/"
+                f"?appid={appid}&count_before=0&count_after=15&l={lang_try}"
             )
-            if is_patch:
-                ts = item.get("date", 0)
-                date_str = self._fmt_ts(ts, "%d.%m.%Y") if ts else "N/A"
-                updates.append(
-                    {
-                        "gid": str(item.get("gid", len(updates))),
-                        "title": title,
-                        "date": date_str,
-                        "timestamp": ts,
-                        "version": self._extract_version_from_text(title, body),
-                        "contents": body,
-                        "url": self._safe_url(item.get("url", "")),
-                    }
-                )
+            adj_data = await self._fetch(adj_url, as_json=True, max_bytes=12_000_000)
+            events = (adj_data or {}).get("events", []) if isinstance(adj_data, dict) else []
+            if events:
+                patch_events = []
+                other_events = []
+                for ev in events:
+                    if not isinstance(ev, dict):
+                        continue
+                    etype = int(ev.get("event_type") or 0)
+                    ann = ev.get("announcement_body") or {}
+                    headline = (ann.get("headline") or ev.get("event_name") or "").strip()
+                    if etype in (12, 13, 14) or any(k in headline.lower() for k in keywords):
+                        patch_events.append(ev)
+                    else:
+                        other_events.append(ev)
 
-        if not updates and items:
-            for item in items[:8]:
-                ts = item.get("date", 0)
-                date_str = self._fmt_ts(ts, "%d.%m.%Y") if ts else "N/A"
+                for ev in (patch_events + other_events):
+                    ann = ev.get("announcement_body") or {}
+                    title = (ann.get("headline") or ev.get("event_name") or "").strip()
+                    body = ann.get("body") or ""
+                    ts = int(ann.get("posttime") or ev.get("rtime32_start_time") or 0)
+                    gid = str(ann.get("gid") or ev.get("gid") or "")
+                    _push_update(
+                        gid=gid,
+                        title=title,
+                        ts=ts,
+                        body=body,
+                        url_str=f"https://store.steampowered.com/news/app/{appid}/view/{gid}" if gid else "",
+                    )
+                    if len(updates) >= 8:
+                        break
+            if updates:
+                break
+
+        # --- УРОВЕНЬ 2 и 3: ISteamNews / GetNewsForApp/v2 (с maxlength=10000 и max_bytes=12MB против обрезки гигантских постов) ---
+        if len(updates) < 5:
+            news_ann, news_all = await asyncio.gather(
+                self._fetch(
+                    f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
+                    f"?appid={appid}&count=20&maxlength=10000&feeds=steam_community_announcements",
+                    as_json=True,
+                    max_bytes=12_000_000,
+                ),
+                self._fetch(
+                    f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
+                    f"?appid={appid}&count=20&maxlength=10000",
+                    as_json=True,
+                    max_bytes=12_000_000,
+                ),
+            )
+            items_ann = (news_ann or {}).get("appnews", {}).get("newsitems", [])
+            items_all = (news_all or {}).get("appnews", {}).get("newsitems", [])
+            combined_items = items_ann + [it for it in items_all if it not in items_ann]
+
+            for item in combined_items:
+                tags = [t.lower() for t in item.get("tags", [])]
                 title = item.get("title", "").strip()
                 body = item.get("contents", "")
-                updates.append(
-                    {
-                        "gid": str(item.get("gid", len(updates))),
-                        "title": title,
-                        "date": date_str,
-                        "timestamp": ts,
-                        "version": self._extract_version_from_text(title, body),
-                        "contents": body,
-                        "url": self._safe_url(item.get("url", "")),
-                    }
+                feed_name = (item.get("feedname") or "").lower()
+                is_patch = (
+                    "patchnotes" in tags
+                    or feed_name == "steam_community_announcements"
+                    or any(k in title.lower() for k in keywords)
                 )
+                if is_patch:
+                    _push_update(
+                        gid=str(item.get("gid", "")),
+                        title=title,
+                        ts=int(item.get("date", 0) or 0),
+                        body=body,
+                        url_str=item.get("url", ""),
+                    )
+                    if len(updates) >= 8:
+                        break
 
-        # Фолбэк 2: парсинг встроенного JSON новостей со страницы store.steampowered.com/news/app/{appid}
+            # Если патч-фильтры не сработали, берём свежие анонсы как есть
+            if not updates and combined_items:
+                for item in combined_items:
+                    _push_update(
+                        gid=str(item.get("gid", "")),
+                        title=item.get("title", "").strip(),
+                        ts=int(item.get("date", 0) or 0),
+                        body=item.get("contents", ""),
+                        url_str=item.get("url", ""),
+                    )
+                    if len(updates) >= 8:
+                        break
+
+        # --- УРОВЕНЬ 4: Официальный RSS-поток сообщества Steam (steamcommunity.com/games/{appid}/rss/) ---
         if not updates:
-            news_html = await self._fetch(f"https://store.steampowered.com/news/app/{appid}?l=russian")
-            if news_html:
-                m_init = re.search(r'data-initialevents="([^"]+)"', news_html)
-                if m_init:
-                    try:
-                        parsed_events = json.loads(html.unescape(m_init.group(1)))
-                        events_list = parsed_events.get("events", []) if isinstance(parsed_events, dict) else []
-                        for ev in events_list[:8]:
-                            ann = ev.get("announcement_body") or {}
-                            title = (ann.get("headline") or ev.get("event_name") or "Обновление").strip()
-                            body = ann.get("body") or ""
-                            ts = int(ann.get("posttime") or ev.get("rtime32_start_time") or 0)
-                            date_str = self._fmt_ts(ts, "%d.%m.%Y") if ts else "N/A"
-                            gid = str(ann.get("gid") or ev.get("gid") or len(updates))
-                            updates.append(
-                                {
-                                    "gid": gid,
-                                    "title": title,
-                                    "date": date_str,
-                                    "timestamp": ts,
-                                    "version": self._extract_version_from_text(title, body),
-                                    "contents": body,
-                                    "url": self._safe_url(f"https://store.steampowered.com/news/app/{appid}/view/{gid}"),
-                                }
-                            )
-                    except Exception:
-                        pass
+            rss_xml = await self._fetch(f"https://steamcommunity.com/games/{appid}/rss/", max_bytes=8_000_000)
+            if rss_xml and "<item>" in rss_xml:
+                rss_items = re.findall(r"<item>(.*?)</item>", rss_xml, re.DOTALL)
+                for r_item in rss_items[:12]:
+                    m_t = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", r_item, re.DOTALL)
+                    m_d = re.search(r"<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", r_item, re.DOTALL)
+                    m_l = re.search(r"<link>(.*?)</link>", r_item, re.DOTALL)
+                    m_p = re.search(r"<pubDate>(.*?)</pubDate>", r_item, re.DOTALL)
+                    m_g = re.search(r"<guid[^>]*>(.*?)</guid>", r_item, re.DOTALL)
+                    r_title = m_t.group(1).strip() if m_t else ""
+                    r_body = m_d.group(1).strip() if m_d else ""
+                    r_link = m_l.group(1).strip() if m_l else ""
+                    r_gid = ""
+                    if m_g:
+                        m_gid_num = re.search(r"(\d{10,25})", m_g.group(1))
+                        r_gid = m_gid_num.group(1) if m_gid_num else m_g.group(1).strip()
+                    r_ts = 0
+                    if m_p:
+                        try:
+                            from email.utils import parsedate_to_datetime
+                            r_ts = int(parsedate_to_datetime(m_p.group(1).strip()).timestamp())
+                        except Exception:
+                            r_ts = 0
+                    _push_update(gid=r_gid, title=r_title, ts=r_ts, body=r_body, url_str=r_link)
+                    if len(updates) >= 8:
+                        break
 
+        # --- УРОВЕНЬ 5: Встроенный JSON новостей со страницы store.steampowered.com/news/app/{appid} ---
+        if not updates:
+            news_html = await self._fetch(
+                f"https://store.steampowered.com/news/app/{appid}?l=russian",
+                max_bytes=8_000_000,
+            )
+            if news_html:
+                for pat in (r'data-initialevents="([^"]+)"', r'data-initial_events="([^"]+)"'):
+                    m_init = re.search(pat, news_html)
+                    if m_init:
+                        try:
+                            parsed_events = json.loads(html.unescape(m_init.group(1)))
+                            events_list = parsed_events.get("events", []) if isinstance(parsed_events, dict) else []
+                            for ev in events_list:
+                                ann = ev.get("announcement_body") or {}
+                                title = (ann.get("headline") or ev.get("event_name") or "Обновление").strip()
+                                body = ann.get("body") or ""
+                                ts = int(ann.get("posttime") or ev.get("rtime32_start_time") or 0)
+                                gid = str(ann.get("gid") or ev.get("gid") or "")
+                                _push_update(
+                                    gid=gid,
+                                    title=title,
+                                    ts=ts,
+                                    body=body,
+                                    url_str=f"https://store.steampowered.com/news/app/{appid}/view/{gid}",
+                                )
+                                if len(updates) >= 8:
+                                    break
+                        except Exception:
+                            pass
+                    if updates:
+                        break
+
+        updates.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
         updates = updates[:8]
         if updates:
             self._set_cache(cache_key, updates, ttl=900)
         return updates
 
-    async def _get_game_build_info(self, appid: str, use_cache: bool = True) -> dict:
-        cache_key = f"build_{appid}"
-        if use_cache:
-            cached = self._get_cache(cache_key, custom_ttl=900)
-            if cached is not None:
-                return cached
+    async def _get_gc_and_uptodate_info(self, appid: str) -> dict:
+        """
+        Уровень 2 проверки (официальные эндпоинты Valve Web API):
+        1) IGCVersion_{appid}/GetServerVersion/v1/ (актуальная версия сервера/клиента для игр Valve: TF2 440, Dota 2 570, CS2 730 и др.).
+        2) ISteamApps/UpToDateCheck/v1/?appid={appid}&version=0 (проверка актуальной версии протокола/сборки).
+        """
+        cache_key = f"valve_gc_utd_{appid}"
+        cached = self._get_cache(cache_key, custom_ttl=900)
+        if cached is not None:
+            return cached
 
-        data = await self._fetch(f"https://api.steamcmd.net/v1/info/{appid}", as_json=True)
-        info = {}
+        gc_task = self._fetch(
+            f"https://api.steampowered.com/IGCVersion_{appid}/GetServerVersion/v1/",
+            as_json=True,
+        )
+        utd_task = self._fetch(
+            f"https://api.steampowered.com/ISteamApps/UpToDateCheck/v1/?appid={appid}&version=0",
+            as_json=True,
+        )
+        gc_res, utd_res = await asyncio.gather(gc_task, utd_task)
+
+        info: dict = {}
         try:
-            if isinstance(data, dict) and data.get("status") == "success":
-                app_node = data.get("data", {}).get(str(appid), {})
-                public_branch = app_node.get("depots", {}).get("branches", {}).get("public", {})
-                if public_branch:
-                    if public_branch.get("buildid"):
-                        info["buildid"] = str(public_branch["buildid"])
-                    if public_branch.get("timeupdated"):
-                        ts = int(public_branch["timeupdated"])
-                        info["timeupdated"] = ts
-                        info["date_str"] = self._fmt_ts(ts, "%d.%m.%Y %H:%M")
+            gc_node = (gc_res or {}).get("result")
+            if isinstance(gc_node, dict) and gc_node.get("success"):
+                if gc_node.get("deploy_version") is not None:
+                    info["gc_deploy_version"] = str(gc_node["deploy_version"])
+                if gc_node.get("active_version") is not None:
+                    info["gc_active_version"] = str(gc_node["active_version"])
+                if gc_node.get("min_allowed_version") is not None:
+                    info["gc_min_version"] = str(gc_node["min_allowed_version"])
+        except Exception:
+            pass
+
+        try:
+            utd_node = (utd_res or {}).get("response")
+            if isinstance(utd_node, dict) and utd_node.get("success"):
+                if utd_node.get("required_version") is not None:
+                    info["required_version"] = str(utd_node["required_version"])
+                if utd_node.get("message"):
+                    info["utd_message"] = str(utd_node["message"]).strip()
         except Exception:
             pass
 
         if info:
             self._set_cache(cache_key, info, ttl=900)
         return info
+
+    async def _get_game_build_info(self, appid: str, use_cache: bool = True, skip_store_api: bool = False) -> dict:
+        cache_key = f"build_{appid}"
+        if use_cache:
+            cached = self._get_cache(cache_key, custom_ttl=900)
+            if cached is not None:
+                return cached
+
+        details = await self._get_steam_build_details(appid, use_cache=use_cache, skip_store_api=skip_store_api)
+        info: dict = {}
+        if details.get("buildid"):
+            info["buildid"] = details["buildid"]
+        if details.get("date_str"):
+            info["date_str"] = details["date_str"]
+        if details.get("gc_active_version"):
+            info["gc_active_version"] = details["gc_active_version"]
+        if details.get("required_version"):
+            info["required_version"] = details["required_version"]
+
+        if info:
+            self._set_cache(cache_key, info, ttl=900)
+        return info
+
+    async def _get_steam_build_details(self, appid: str, use_cache: bool = True, skip_store_api: bool = False) -> dict:
+        """
+        Многоуровневый 100% динамический сбор и верификация технических данных Steam:
+        - Уровень 1: SteamCMD / PICS API (api.steamcmd.net/v1/info/{appid}) — BuildID, ChangeNumber, ветки, Depots, Manifest GID, бинарники запуска.
+        - Уровень 2: Valve Game Coordinator & UpToDateCheck API — active_version, deploy_version, min_allowed_version, required_version.
+        - Уровень 3: Steam Store appdetails + Steam News — пакеты подписок (sub/packages), DLC, платформы, дата релиза и номер сборки из патчноутов.
+        """
+        cache_key = f"steam_pics_full_{appid}"
+        if use_cache and not skip_store_api:
+            cached = self._get_cache(cache_key, custom_ttl=900)
+            if cached is not None:
+                return cached
+
+        pics_task = self._fetch(f"https://api.steamcmd.net/v1/info/{appid}", as_json=True)
+        gc_utd_task = self._get_gc_and_uptodate_info(appid)
+        cc = self._get_cc()
+
+        if skip_store_api:
+            data, gc_utd = await asyncio.gather(pics_task, gc_utd_task)
+            store_res = None
+        else:
+            store_task = self._fetch(
+                f"https://store.steampowered.com/api/appdetails?appids={appid}&l=russian&cc={cc}&filters=basic,packages,platforms,release_date",
+                as_json=True,
+            )
+            data, gc_utd, store_res = await asyncio.gather(pics_task, gc_utd_task, store_task)
+
+        result: dict = {
+            "buildid": "",
+            "date_str": "",
+            "change_number": "",
+            "installdir": "",
+            "branches": [],
+            "depots": [],
+            "executables": [],
+            "packages": [],
+            "dlc_count": 0,
+            "total_size": 0,
+            "gc_deploy_version": gc_utd.get("gc_deploy_version", ""),
+            "gc_active_version": gc_utd.get("gc_active_version", ""),
+            "gc_min_version": gc_utd.get("gc_min_version", ""),
+            "required_version": gc_utd.get("required_version", ""),
+            "sources_ok": [],
+            "sources_warn": [],
+        }
+
+        # --- УРОВЕНЬ 1: PICS / SteamCMD ---
+        pics_ok = False
+        try:
+            app_node = None
+            if isinstance(data, dict):
+                data_map = data.get("data")
+                if isinstance(data_map, dict) and isinstance(data_map.get(str(appid)), dict):
+                    app_node = data_map[str(appid)]
+
+            if app_node:
+                if app_node.get("_change_number"):
+                    result["change_number"] = str(app_node["_change_number"])
+
+                config_node = app_node.get("config") or {}
+                depots_node = app_node.get("depots") or {}
+
+                if config_node.get("installdir"):
+                    result["installdir"] = str(config_node["installdir"])
+
+                launch_node = config_node.get("launch") or {}
+                if isinstance(launch_node, dict):
+                    seen_exes = set()
+                    for _idx, l_item in launch_node.items():
+                        if not isinstance(l_item, dict):
+                            continue
+                        exe = (l_item.get("executable") or "").strip()
+                        if not exe:
+                            continue
+                        l_cfg = l_item.get("config") or {}
+                        os_tag = (l_cfg.get("oslist") or "").strip()
+                        arch_tag = (l_cfg.get("osarch") or "").strip()
+                        desc = (l_item.get("description") or "").strip()
+                        key = f"{exe}|{os_tag}|{arch_tag}"
+                        if key in seen_exes:
+                            continue
+                        seen_exes.add(key)
+                        result["executables"].append(
+                            {
+                                "exe": exe,
+                                "os": os_tag,
+                                "arch": arch_tag,
+                                "desc": desc,
+                            }
+                        )
+
+                branches = depots_node.get("branches") or {}
+                public_branch = branches.get("public") or {}
+                if public_branch:
+                    if public_branch.get("buildid"):
+                        result["buildid"] = str(public_branch["buildid"])
+                    if public_branch.get("timeupdated"):
+                        ts = int(public_branch["timeupdated"])
+                        result["date_str"] = self._fmt_ts(ts, "%d.%m.%Y %H:%M")
+
+                branch_list = []
+                for b_name, b_meta in branches.items():
+                    if isinstance(b_meta, dict) and b_meta.get("buildid"):
+                        b_ts = int(b_meta.get("timeupdated") or 0)
+                        branch_list.append(
+                            {
+                                "name": str(b_name),
+                                "buildid": str(b_meta["buildid"]),
+                                "timeupdated": b_ts,
+                                "date_str": self._fmt_ts(b_ts, "%d.%m.%Y %H:%M") if b_ts else "",
+                                "pwd": bool(b_meta.get("pwdrequired")),
+                            }
+                        )
+                branch_list.sort(key=lambda x: x["timeupdated"], reverse=True)
+                result["branches"] = branch_list
+
+                depots_list = []
+                total_bytes = 0
+                for dep_id, dep_val in depots_node.items():
+                    if not str(dep_id).isdigit() or not isinstance(dep_val, dict):
+                        continue
+                    manifests = dep_val.get("manifests") or {}
+                    pub_man = manifests.get("public")
+                    gid = ""
+                    size_bytes = 0
+                    download_bytes = 0
+                    if isinstance(pub_man, dict):
+                        gid = str(pub_man.get("gid") or "")
+                        try:
+                            size_bytes = int(pub_man.get("size") or 0)
+                        except (ValueError, TypeError):
+                            size_bytes = 0
+                        try:
+                            download_bytes = int(pub_man.get("download") or 0)
+                        except (ValueError, TypeError):
+                            download_bytes = 0
+                    elif pub_man:
+                        gid = str(pub_man)
+
+                    cfg = dep_val.get("config") or {}
+                    os_list = (cfg.get("oslist") or "").strip()
+                    os_arch = (cfg.get("osarch") or "").strip()
+                    lang = (cfg.get("language") or "").strip()
+                    dep_name = (dep_val.get("name") or "").strip()
+                    if not dep_name:
+                        meta_parts = [p for p in (os_list.upper(), f"{os_arch}-bit" if os_arch else "", lang.upper()) if p]
+                        dep_name = f"Depot {dep_id}" + (f" ({', '.join(meta_parts)})" if meta_parts else "")
+
+                    if gid or size_bytes or dep_val.get("name"):
+                        total_bytes += size_bytes
+                        depots_list.append(
+                            {
+                                "id": str(dep_id),
+                                "name": dep_name,
+                                "gid": gid,
+                                "size": size_bytes,
+                                "download": download_bytes,
+                                "os": os_list,
+                                "lang": lang,
+                            }
+                        )
+
+                depots_list.sort(key=lambda x: (-x["size"], int(x["id"])))
+                result["depots"] = depots_list
+                result["total_size"] = total_bytes
+
+                if result["buildid"] or result["depots"] or result["executables"]:
+                    pics_ok = True
+        except Exception:
+            pass
+
+        if pics_ok:
+            result["sources_ok"].append("Steam PICS")
+        else:
+            result["sources_warn"].append("Steam PICS (неполный ответ)")
+
+        # --- УРОВЕНЬ 2: Valve Game Coordinator & UpToDateCheck ---
+        if gc_utd:
+            result["sources_ok"].append("Valve GC / UpToDateCheck")
+            # Если PICS не отдал buildid, подставляем версию из GC или UpToDateCheck
+            if not result["buildid"]:
+                fb_ver = gc_utd.get("gc_active_version") or gc_utd.get("required_version")
+                if fb_ver and fb_ver != "0":
+                    result["buildid"] = fb_ver
+        else:
+            result["sources_warn"].append("Valve GC API")
+
+        # --- УРОВЕНЬ 3: Steam Store AppDetails (пакеты/подписки и DLC) + Новости ---
+        store_node = (store_res or {}).get(str(appid), {}) if not skip_store_api else {}
+        if not skip_store_api and (not store_node.get("success") or not isinstance(store_node.get("data"), dict)):
+            # Пробуем регион US для скрытых в локальном CC игр
+            store_us = await self._fetch(
+                f"https://store.steampowered.com/api/appdetails?appids={appid}&l=russian&cc=us&filters=basic,packages,platforms,release_date",
+                as_json=True,
+            )
+            store_node = (store_us or {}).get(str(appid), {})
+
+        if store_node.get("success") and isinstance(store_node.get("data"), dict):
+            sdata = store_node["data"]
+            result["sources_ok"].append("Steam Store API")
+            result["dlc_count"] = len(sdata.get("dlc") or [])
+            for pkg_group in sdata.get("package_groups") or []:
+                if not isinstance(pkg_group, dict):
+                    continue
+                for sub in pkg_group.get("subs") or []:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_id = str(sub.get("packageid") or "")
+                    opt_txt = re.sub(r"<[^>]+>", " ", str(sub.get("option_text") or "")).strip()
+                    opt_txt = re.sub(r"\s+", " ", html.unescape(opt_txt))
+                    if sub_id:
+                        result["packages"].append(
+                            {
+                                "subid": sub_id,
+                                "name": opt_txt[:75] or f"Package {sub_id}",
+                                "is_free": bool(sub.get("is_free_license")),
+                            }
+                        )
+            if not result["date_str"]:
+                rel_d = (sdata.get("release_date") or {}).get("date")
+                if rel_d:
+                    result["release_date"] = str(rel_d)
+
+        # Резервное извлечение версии/билда из новостей, если ни PICS, ни GC не дали версию
+        if not result["buildid"]:
+            updates = await self._get_game_updates(appid)
+            if updates:
+                result["sources_ok"].append("Steam News")
+                if updates[0].get("version"):
+                    result["buildid"] = updates[0]["version"]
+                if not result["date_str"] and updates[0].get("date"):
+                    result["date_str"] = updates[0]["date"]
+
+        has_any_data = bool(
+            result["buildid"]
+            or result["depots"]
+            or result["executables"]
+            or result["packages"]
+            or result["gc_active_version"]
+            or result["required_version"]
+        )
+        # Если skip_store_api=True, не перезаписываем полный кэш steam_pics_full (чтобы кнопка "Билды и файлы" загрузила и пакеты Store)
+        if not skip_store_api:
+            self._set_cache(cache_key, result, ttl=900 if has_any_data else 30)
+        return result
 
     async def _get_game_data(self, appid: str) -> dict | None:
         cc = self._get_cc()
@@ -2144,6 +3137,7 @@ class SteamMod(loader.Module):
             store_task = self._fetch(
                 f"https://store.steampowered.com/api/appdetails?appids={appid}&l=russian&cc={cc}",
                 as_json=True,
+                retry_429=True,
             )
             online_task = self._fetch(
                 f"https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}",
@@ -2154,28 +3148,45 @@ class SteamMod(loader.Module):
                 as_json=True,
             )
             charts_task = self._fetch(f"https://steamcharts.com/app/{appid}")
-            build_task = self._get_game_build_info(appid)
+            build_task = self._get_game_build_info(appid, skip_store_api=True)
             updates_task = self._get_game_updates(appid)
 
             store_res, online_res, reviews_res, charts_html, build_info, updates = await asyncio.gather(
                 store_task, online_task, reviews_task, charts_task, build_task, updates_task
             )
 
-            app_block = (store_res or {}).get(str(appid), {})
+            app_block = (store_res or {}).get(str(appid), {}) if isinstance(store_res, dict) else {}
             region_fallback = None
+            region_fallback_reason = None
+
+            # Если основной регион не вернул данные (возможен временный 429 или мягкий лимит Steam Store),
+            # делаем одну контрольную повторную попытку по тому же региону перед переключением на запасной.
+            if not app_block.get("success") or not app_block.get("data"):
+                await asyncio.sleep(0.6)
+                retry_res = await self._fetch(
+                    f"https://store.steampowered.com/api/appdetails?appids={appid}&l=russian&cc={cc}",
+                    as_json=True,
+                    retry_429=True,
+                )
+                if isinstance(retry_res, dict):
+                    store_res = retry_res
+                    app_block = retry_res.get(str(appid), {})
 
             if not app_block.get("success") or not app_block.get("data"):
+                explicitly_blocked = isinstance(store_res, dict) and (store_res.get(str(appid), {}).get("success") is False)
                 for fallback_cc in ("kz", "us", "de"):
                     if fallback_cc == cc:
                         continue
                     fb_res = await self._fetch(
                         f"https://store.steampowered.com/api/appdetails?appids={appid}&l=russian&cc={fallback_cc}",
                         as_json=True,
+                        retry_429=True,
                     )
-                    fb_block = (fb_res or {}).get(str(appid), {})
+                    fb_block = (fb_res or {}).get(str(appid), {}) if isinstance(fb_res, dict) else {}
                     if fb_block.get("success") and fb_block.get("data"):
                         app_block = fb_block
                         region_fallback = fallback_cc.upper()
+                        region_fallback_reason = "blocked" if explicitly_blocked else "api_error"
                         break
 
             if not app_block.get("success") or not app_block.get("data"):
@@ -2184,6 +3195,7 @@ class SteamMod(loader.Module):
             game = app_block["data"]
             game["used_cc"] = cc.upper()
             game["region_fallback"] = region_fallback
+            game["region_fallback_reason"] = region_fallback_reason
             game["build_info"] = build_info
             game["updates"] = updates
 
@@ -2381,55 +3393,77 @@ class SteamMod(loader.Module):
             return []
 
         cc = self._get_cc()
+        appids = [str(r["appid"]) for r in ranks]
+        titles_map: dict[str, str] = {}
+        missing_aids: list[str] = []
 
-        sem = asyncio.Semaphore(4)
-
-        async def _resolve_app_title(aid: str) -> str:
-            t_cache = f"app_title_{aid}"
-            c_name = self._get_cache(t_cache, custom_ttl=86400)
+        for aid in appids:
+            c_name = self._get_cache(f"app_title_{aid}", custom_ttl=86400)
             if c_name:
-                return c_name
+                titles_map[aid] = c_name
+            else:
+                missing_aids.append(aid)
 
-            async with sem:
-                for try_cc in dict.fromkeys((cc, "us", "de")):
-                    res = await self._fetch(
-                        f"https://store.steampowered.com/api/appdetails?appids={aid}&filters=basic&l=russian&cc={try_cc}",
+        # Уровень 1: параллельный запрос индивидуальных appdetails?filters=basic (Steam запрещает списки appids для filters=basic!)
+        if missing_aids:
+            sem = asyncio.Semaphore(3)
+
+            async def _fetch_single_title(aid: str, idx: int):
+                await asyncio.sleep((idx % 3) * 0.15)
+                async with sem:
+                    for try_cc in dict.fromkeys((cc, "us")):
+                        res = await self._fetch(
+                            f"https://store.steampowered.com/api/appdetails?appids={aid}&filters=basic&l=russian&cc={try_cc}",
+                            as_json=True,
+                            retry_429=True,
+                        )
+                        node = (res or {}).get(aid) or {}
+                        if node.get("success") and isinstance(node.get("data"), dict) and node["data"].get("name"):
+                            t = node["data"]["name"]
+                            titles_map[aid] = t
+                            self._set_cache(f"app_title_{aid}", t, ttl=86400)
+                            return
+
+                    # Уровень 2: поиск по точному AppID в storesearch (работает даже для игр с региональным локом)
+                    sr = await self._fetch(
+                        f"https://store.steampowered.com/api/storesearch/?term={aid}&l=russian&cc=us",
                         as_json=True,
-                        retry_429=True,
                     )
-                    node = (res or {}).get(aid, {})
-                    if node.get("success") and isinstance(node.get("data"), dict) and node["data"].get("name"):
-                        title = node["data"]["name"]
-                        self._set_cache(t_cache, title, ttl=86400)
-                        return title
+                    for item in (sr or {}).get("items", []):
+                        if str(item.get("id")) == aid and item.get("name"):
+                            t = str(item["name"]).strip()
+                            titles_map[aid] = t
+                            self._set_cache(f"app_title_{aid}", t, ttl=86400)
+                            return
 
-                # Фолбэк через страницу сообщества Steam (работает даже для скрытых из магазина регионов игр)
-                comm_html = await self._fetch(f"https://steamcommunity.com/app/{aid}")
-                if comm_html:
-                    m_app = re.search(r'<div\s+class="apphub_AppName[^"]*">([^<]+)</div>', comm_html)
-                    if m_app:
-                        title = html.unescape(m_app.group(1).strip())
-                        if title:
-                            self._set_cache(t_cache, title, ttl=86400)
-                            return title
+                    # Уровень 3: страница сообщества Steam Community
+                    comm_html = await self._fetch(f"https://steamcommunity.com/app/{aid}")
+                    if comm_html:
+                        m_app = re.search(r'<div\s+class="apphub_AppName[^"]*">([^<]+)</div>', comm_html)
+                        if not m_app:
+                            m_app = re.search(r"<title>\s*(?:Сообщество Steam|Steam Community)\s*::\s*([^<]+)</title>", comm_html)
+                        if m_app:
+                            t = html.unescape(m_app.group(1).strip())
+                            if t:
+                                titles_map[aid] = t
+                                self._set_cache(f"app_title_{aid}", t, ttl=86400)
 
-            return f"App {aid}"
+            await asyncio.gather(*[_fetch_single_title(a, i) for i, a in enumerate(missing_aids)])
+
+        live_sem = asyncio.Semaphore(5)
 
         async def _parse_single_rank(rank_item: dict) -> dict:
             aid = str(rank_item["appid"])
-            name_task = _resolve_app_title(aid)
-            live_task = self._fetch(
-                f"https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={aid}",
-                as_json=True,
-            )
-            name, live_res = await asyncio.gather(name_task, live_task)
-
+            async with live_sem:
+                live_res = await self._fetch(
+                    f"https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={aid}",
+                    as_json=True,
+                )
             live_players = (live_res or {}).get("response", {}).get("player_count")
             peak_players = rank_item.get("peak_in_game", 0)
-
             return {
                 "appid": aid,
-                "name": name,
+                "name": titles_map.get(aid) or f"App {aid}",
                 "current_players": live_players if live_players is not None else peak_players,
             }
 
@@ -2443,40 +3477,88 @@ class SteamMod(loader.Module):
         if cached:
             return cached
 
+        cc = self._get_cc()
         userdata_task = self._fetch(
             "https://store.steampowered.com/stats/userdata.json", as_json=True
         )
-        catalog_task = self._fetch(
-            "https://store.steampowered.com/search/results/?query=&infinite=1&json=1",
+        catalog_all_task = self._fetch(
+            f"https://store.steampowered.com/search/results/?query=&cc={cc}&infinite=1&json=1",
             as_json=True,
         )
-        top_games_task = self._get_parsed_top_games(limit=8)
+        catalog_games_task = self._fetch(
+            f"https://store.steampowered.com/search/results/?query=&category1=998&cc={cc}&infinite=1&json=1",
+            as_json=True,
+        )
+        catalog_dlc_task = self._fetch(
+            f"https://store.steampowered.com/search/results/?query=&category1=21&cc={cc}&infinite=1&json=1",
+            as_json=True,
+        )
+        catalog_specials_task = self._fetch(
+            f"https://store.steampowered.com/search/results/?query=&specials=1&cc={cc}&infinite=1&json=1",
+            as_json=True,
+        )
+        top_games_task = self._get_parsed_top_games(limit=10)
 
-        userdata, catalog, top_games = await asyncio.gather(
-            userdata_task, catalog_task, top_games_task
+        userdata, cat_all, cat_games, cat_dlc, cat_spec, top_games = await asyncio.gather(
+            userdata_task,
+            catalog_all_task,
+            catalog_games_task,
+            catalog_dlc_task,
+            catalog_specials_task,
+            top_games_task,
         )
 
         online_now = 0
         peak_48h = 0
-        if isinstance(userdata, list) and userdata:
-            points = userdata[0].get("data", [])
-            if points:
-                online_now = points[-1][1]
-                peak_48h = max(p[1] for p in points)
+        min_48h = 0
+        in_game_now = 0
+        in_game_peak_48h = 0
+        last_point_ts = 0
 
-        total_products = (catalog or {}).get("total_count", 0)
+        if isinstance(userdata, list):
+            for series in userdata:
+                if not isinstance(series, dict):
+                    continue
+                label = str(series.get("label") or "").lower()
+                pts = series.get("data") or []
+                if not pts:
+                    continue
+                vals = [int(p[1]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if not vals:
+                    continue
+                if "in-game" in label or "ingame" in label:
+                    in_game_now = vals[-1]
+                    in_game_peak_48h = max(vals)
+                elif not online_now:
+                    online_now = vals[-1]
+                    peak_48h = max(vals)
+                    min_48h = min(vals)
+                    raw_ts = pts[-1][0]
+                    if raw_ts:
+                        last_point_ts = int(raw_ts // 1000) if raw_ts > 10**11 else int(raw_ts)
+
         games_online = [
             (g["name"], g["current_players"])
             for g in top_games
             if g.get("current_players")
         ]
         games_online.sort(key=lambda x: x[1], reverse=True)
+        top10_sum = sum(cnt for _, cnt in games_online)
 
         stats = {
             "online_now": online_now,
             "peak_48h": peak_48h,
-            "total_products": total_products,
+            "min_48h": min_48h,
+            "in_game_now": in_game_now,
+            "in_game_peak_48h": in_game_peak_48h,
+            "last_point_ts": last_point_ts,
+            "total_products": int((cat_all or {}).get("total_count") or 0),
+            "total_games": int((cat_games or {}).get("total_count") or 0),
+            "total_dlc": int((cat_dlc or {}).get("total_count") or 0),
+            "total_specials": int((cat_spec or {}).get("total_count") or 0),
             "games_online": games_online,
+            "top10_sum": top10_sum,
+            "cc": cc.upper(),
         }
         self._set_cache(cache_key, stats)
         return stats
@@ -2887,22 +3969,29 @@ class SteamMod(loader.Module):
         name = utils.escape_html(game.get("name", "Неизвестно"))
         lines = [f"🎮 <b>{name}</b> (<code>{appid}</code>)"]
 
-        if game.get("region_fallback"):
-            lines.append(
-                f"🚫 <b>Регион {game.get('used_cc')}:</b> <i>недоступно (данные {game['region_fallback']})</i>"
-            )
+        fb_cc = game.get("region_fallback")
+        if fb_cc:
+            if game.get("region_fallback_reason") == "api_error":
+                lines.append(
+                    f"ℹ️ <b>Регион {game.get('used_cc')}:</b> <i>временный сбой API (показаны данные {fb_cc})</i>"
+                )
+            else:
+                lines.append(
+                    f"🚫 <b>Регион {game.get('used_cc')}:</b> <i>недоступно в магазине (данные {fb_cc})</i>"
+                )
 
+        price_lbl = f"Цена ({fb_cc})" if fb_cc else "Цена"
         if game.get("is_free"):
-            lines.append("💳 <b>Цена:</b> Бесплатно")
+            lines.append(f"💳 <b>{price_lbl}:</b> Бесплатно")
         elif game.get("price_overview"):
             po = game["price_overview"]
             final_fmt = utils.escape_html(po.get("final_formatted", ""))
             disc = po.get("discount_percent", 0)
             if disc > 0:
                 init_fmt = utils.escape_html(po.get("initial_formatted", ""))
-                lines.append(f"💳 <b>Цена:</b> {final_fmt} (🏷 <b>-{disc}%</b> от <s>{init_fmt}</s>)")
+                lines.append(f"💳 <b>{price_lbl}:</b> {final_fmt} (🏷 <b>-{disc}%</b> от <s>{init_fmt}</s>)")
             else:
-                lines.append(f"💳 <b>Цена:</b> {final_fmt}")
+                lines.append(f"💳 <b>{price_lbl}:</b> {final_fmt}")
 
         online_stats = game.get("online_stats", {})
         curr_p = online_stats.get("current")
@@ -2973,7 +4062,7 @@ class SteamMod(loader.Module):
     def _game_keyboard(self, appid: str) -> list:
         return [
             [
-                {"text": "💱 Цены по регионам", "callback": self._cb_game_prices, "args": (appid, self.config["price_mode"], 0, None)},
+                {"text": "💱 Цены по регионам", "callback": self._cb_game_prices, "args": (appid, self.config["price_mode"], None, 0)},
                 {"text": "🔄 Патчи и билды", "callback": self._cb_game_updates, "args": (appid,)},
             ],
             [
@@ -3070,10 +4159,33 @@ class SteamMod(loader.Module):
         elif is_private:
             lines.append("📊 <i>Статистика скрыта настройками приватности</i>")
 
-        has_html_ban = bool(prof.get("html_bans"))
-        vac_str = "🔴 Есть баны" if (prof.get("vac_xml") == "1" or has_html_ban) else "🟢 Банов нет"
-        trade_raw = prof.get("trade_xml", "None")
-        trade_str = "🟢 Обмен ОК" if trade_raw.lower() == "none" else f"🔴 Обмен: {utils.escape_html(trade_raw)}"
+        b_info = prof.get("bans_info") or {}
+        vac_cnt = int(b_info.get("NumberOfVACBans", 0) or (1 if prof.get("vac_xml") == "1" else 0))
+        game_cnt = int(b_info.get("NumberOfGameBans", 0) or 0)
+        comm_banned = bool(b_info.get("CommunityBanned", False))
+        html_bans = prof.get("html_bans") or []
+
+        ban_tags = []
+        if vac_cnt > 0:
+            ban_tags.append(f"VAC: {vac_cnt}")
+        if game_cnt > 0:
+            ban_tags.append(f"Game Ban: {game_cnt}")
+        if comm_banned:
+            ban_tags.append("Сообщество")
+        if not ban_tags and html_bans:
+            ban_tags.append(f"Есть ({len(html_bans)})")
+
+        vac_str = f"🔴 {', '.join(ban_tags)}" if ban_tags else "🟢 Банов нет"
+
+        econ_api = str(b_info.get("EconomyBan") or "none").lower()
+        trade_raw = str(prof.get("trade_xml") or "None")
+        if econ_api not in ("none", ""):
+            trade_str = f"🔴 Обмен: {utils.escape_html(econ_api)}"
+        elif trade_raw.lower() != "none":
+            trade_str = f"🔴 Обмен: {utils.escape_html(trade_raw)}"
+        else:
+            trade_str = "🟢 Обмен ОК"
+
         lim_str = "⚠️ <$5" if prof.get("limited_xml") == "1" else "✅ Полный"
         lines.append(f"🛡️ {vac_str} • {trade_str} • {lim_str}")
 
@@ -3197,16 +4309,123 @@ class SteamMod(loader.Module):
 
         kb = []
         if len(pages) > 1:
-            kb.append(
-                [
-                    {"text": "◀️", "callback": self._cb_game_reqs, "args": (appid, page - 1)},
-                    {"text": f"Стр. {page + 1}/{len(pages)}", "callback": self._cb_noop},
-                    {"text": "▶️", "callback": self._cb_game_reqs, "args": (appid, page + 1)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_game_reqs, (appid,), page, len(pages), f"Стр. {page + 1}/{len(pages)}"))
         kb.append([{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}])
 
         await self._safe_edit(call, text=header + pages[page], reply_markup=kb)
+
+    async def _cb_game_build_files(self, call: InlineCall, appid: str, page: int = 0):
+        """Отображает полную техническую информацию о билдах, GC-версиях, ветках, пакетах и депо из Steam."""
+        game, details = await asyncio.gather(
+            self._get_game_data(appid),
+            self._get_steam_build_details(appid),
+        )
+        title = utils.escape_html(game["name"]) if game else f"App {appid}"
+        branches = details.get("branches") or []
+        depots = details.get("depots") or []
+        executables = details.get("executables") or []
+        packages = details.get("packages") or []
+        total_size = details.get("total_size") or 0
+
+        def _fmt_size(num_bytes: int) -> str:
+            if num_bytes <= 0:
+                return ""
+            for unit in ("Б", "КБ", "МБ", "ГБ"):
+                if num_bytes < 1024.0:
+                    return f"{num_bytes:.1f} {unit}" if unit != "Б" else f"{int(num_bytes)} Б"
+                num_bytes /= 1024.0
+            return f"{num_bytes:.1f} ТБ"
+
+        lines = [f"📦 <b>Билды и структура файлов Steam — {title}</b> (<code>{appid}</code>)\n"]
+
+        if details.get("buildid"):
+            dt_part = f" от <code>{details['date_str']}</code>" if details.get("date_str") else ""
+            lines.append(f"🏷 <b>Актуальный BuildID / Версия:</b> <code>{utils.escape_html(details['buildid'])}</code>{dt_part}")
+        if details.get("change_number"):
+            lines.append(f"🧾 <b>PICS ChangeNumber:</b> <code>#{utils.escape_html(details['change_number'])}</code>")
+        if details.get("installdir"):
+            lines.append(f"📂 <b>Каталог установки:</b> <code>{utils.escape_html(details['installdir'])}</code>")
+        if total_size > 0:
+            lines.append(f"💾 <b>Суммарный объём депо:</b> <code>{_fmt_size(total_size)}</code>")
+
+        # Уровень 2: данные Game Coordinator / UpToDateCheck
+        gc_parts = []
+        if details.get("gc_active_version"):
+            gc_parts.append(f"Active <code>{utils.escape_html(details['gc_active_version'])}</code>")
+        if details.get("gc_deploy_version") and details.get("gc_deploy_version") != details.get("gc_active_version"):
+            gc_parts.append(f"Deploy <code>{utils.escape_html(details['gc_deploy_version'])}</code>")
+        if details.get("gc_min_version"):
+            gc_parts.append(f"Min Client <code>{utils.escape_html(details['gc_min_version'])}</code>")
+        if details.get("required_version") and details.get("required_version") not in (
+            details.get("gc_active_version"),
+            "0",
+        ):
+            gc_parts.append(f"Required <code>{utils.escape_html(details['required_version'])}</code>")
+        if gc_parts:
+            lines.append(f"🎯 <b>Valve Game Coordinator:</b> {' • '.join(gc_parts)}")
+
+        if branches:
+            lines.append("\n🌿 <b>Ветки сборки (Branches):</b>")
+            for br in branches[:6]:
+                b_dt = f" ({br['date_str']})" if br.get("date_str") else ""
+                lock_ico = " 🔒" if br.get("pwd") else ""
+                lines.append(f"• <code>{utils.escape_html(br['name'])}</code>{lock_ico}: Build <code>{br['buildid']}</code>{b_dt}")
+
+        if executables:
+            lines.append("\n⚙️ <b>Исполняемые файлы запуска:</b>")
+            for ex in executables[:5]:
+                os_info = f" [{ex['os'].upper()}{' ' + ex['arch'] if ex.get('arch') else ''}]" if ex.get("os") else ""
+                lines.append(f"• <code>{utils.escape_html(ex['exe'])}</code>{os_info}")
+
+        kb = []
+        if depots:
+            per_page = 6
+            total_pages = max(1, (len(depots) + per_page - 1) // per_page)
+            page = page % total_pages
+            chunk = depots[page * per_page : (page + 1) * per_page]
+
+            lines.append(f"\n🗂 <b>Пакеты файлов / Depots ({len(depots)} • стр. {page + 1}/{total_pages}):</b>")
+            for dep in chunk:
+                dname = utils.escape_html(dep["name"])
+                sz_str = _fmt_size(dep["size"])
+                dl_str = _fmt_size(dep["download"])
+                sz_part = f" • <code>{sz_str}</code>" if sz_str else ""
+                if dl_str and dl_str != sz_str:
+                    sz_part += f" (загрузка <code>{dl_str}</code>)"
+                gid_part = f"\n   Manifest GID: <code>{dep['gid']}</code>" if dep.get("gid") else ""
+                lines.append(f"• <b>{dname}</b> (<code>{dep['id']}</code>){sz_part}{gid_part}")
+
+            if total_pages > 1:
+                kb.extend(self._build_page_nav(self._cb_game_build_files, (appid,), page, total_pages, f"Depots {page + 1}/{total_pages}"))
+        elif packages:
+            lines.append(f"\n📦 <b>Пакеты подписок Steam Store ({len(packages)} • DLC: {details.get('dlc_count', 0)}):</b>")
+            for pkg in packages[:6]:
+                lines.append(f"• SubID <code>{pkg['subid']}</code> — {utils.escape_html(pkg['name'])}")
+            lines.append("<i>ℹ️ Детальные манифесты депо не отданы PICS-шлюзом для данного AppID.</i>")
+        elif not details.get("buildid") and not gc_parts:
+            lines.append("\n<i>Техническая информация о депо и манифестах недоступна для данного AppID.</i>")
+
+        # Статус верификации источников
+        ok_list = details.get("sources_ok") or []
+        if ok_list:
+            lines.append(f"\n✅ <i>Источники проверки: {', '.join(ok_list)}</i>")
+
+        kb.append(
+            [
+                {"text": "🔄 Обновить", "callback": self._cb_game_build_refresh, "args": (appid,)},
+                {"text": "📋 К списку патчей", "callback": self._cb_game_updates, "args": (appid,)},
+            ]
+        )
+        kb.append([{"text": "🎮 Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}])
+
+        await self._safe_edit(call, text="\n".join(lines), reply_markup=kb)
+
+    async def _cb_game_build_refresh(self, call: InlineCall, appid: str):
+        self.cache.pop(f"steam_pics_full_{appid}", None)
+        self.cache.pop(f"valve_gc_utd_{appid}", None)
+        self.cache.pop(f"build_{appid}", None)
+        await call.answer("🔄 Перепроверка источников Steam...", show_alert=False)
+        await self._cb_game_build_files(call, appid, page=0)
 
     async def _cb_game_ach_global(self, call: InlineCall, appid: str, page: int = 0):
         game, achs = await asyncio.gather(
@@ -3233,39 +4452,44 @@ class SteamMod(loader.Module):
                 pct = a["percent"]
                 desc = f"\n   <i>{utils.escape_html(a['description'])}</i>" if a.get("description") else ""
                 lines.append(f"{idx}. <b>{aname}</b> — <code>{pct:.2f}%</code>{desc}")
+
+            if all(a.get("is_raw_code") for a in chunk):
+                lines.append("\n⚠️ <i>Схема названий Steam не ответила — показаны системные коды. Нажмите «🔄 Обновить».</i>")
             lines.append(f"\n<i>Личный прогресс:</i> <code>.steamach {appid} [профиль]</code>")
             text = "\n".join(lines)
 
             if total_pages > 1:
-                nav_row = []
-                if total_pages > 5:
-                    nav_row.append({"text": "⏪ -5", "callback": self._cb_game_ach_global, "args": (appid, page - 5)})
-                nav_row.extend(
-                    [
-                        {"text": "◀️", "callback": self._cb_game_ach_global, "args": (appid, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_game_ach_global, "args": (appid, page + 1)},
-                    ]
-                )
-                if total_pages > 5:
-                    nav_row.append({"text": "+5 ⏩", "callback": self._cb_game_ach_global, "args": (appid, page + 5)})
-                kb.append(nav_row)
+                kb.extend(self._build_page_nav(self._cb_game_ach_global, (appid,), page, total_pages))
 
-        kb.append([{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}])
+        kb.append(
+            [
+                {"text": "🔄 Обновить", "callback": self._cb_game_ach_refresh, "args": (appid,)},
+                {"text": "◀️ Карточка", "callback": self._cb_game_main, "args": (appid,)},
+            ]
+        )
         await self._safe_edit(call, text=text, reply_markup=kb)
+
+    async def _cb_game_ach_refresh(self, call: InlineCall, appid: str):
+        self.cache.pop(f"ach_schema_v4_{appid}", None)
+        self.cache.pop(f"ach_enriched_v4_{appid}", None)
+        await call.answer("🔄 Перезагрузка схемы достижений...", show_alert=False)
+        await self._cb_game_ach_global(call, appid, page=0)
 
     async def _cb_game_updates(self, call: InlineCall, appid: str):
         game = await self._get_game_data(appid)
         title = utils.escape_html(game["name"]) if game else appid
-        updates = game.get("updates", []) if game else await self._get_game_updates(appid)
-        build_info = game.get("build_info", {}) if game else await self._get_game_build_info(appid)
+        updates = (game.get("updates") if game else None) or await self._get_game_updates(appid)
+        if game and updates and not game.get("updates"):
+            game["updates"] = updates
+        build_info = (game.get("build_info") if game else None) or await self._get_game_build_info(appid)
 
         if not updates:
             await self._safe_edit(
                 call,
                 text=f"🔄 <b>Обновления — {title}:</b>\n\n<i>Официальные журналы изменений не найдены.</i>",
                 reply_markup=[
-                    [{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}]
+                    [{"text": "📦 Билды и файлы (Steam)", "callback": self._cb_game_build_files, "args": (appid, 0)}],
+                    [{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}],
                 ],
             )
             return
@@ -3297,12 +4521,13 @@ class SteamMod(loader.Module):
         if row:
             kb.append(row)
 
+        kb.append([{"text": "📦 Билды и файлы (Steam)", "callback": self._cb_game_build_files, "args": (appid, 0)}])
         kb.append([{"text": "◀️ Вернуться к карточке", "callback": self._cb_game_main, "args": (appid,)}])
         await self._safe_edit(call, text="\n".join(lines), reply_markup=kb)
 
     async def _cb_game_update_detail(self, call: InlineCall, appid: str, idx: int, page: int = 0):
         game = await self._get_game_data(appid)
-        updates = game.get("updates", []) if game else await self._get_game_updates(appid)
+        updates = (game.get("updates") if game else None) or await self._get_game_updates(appid)
         if not updates or idx >= len(updates):
             await call.answer("Обновление не найдено.", show_alert=True)
             return
@@ -3322,13 +4547,7 @@ class SteamMod(loader.Module):
 
         kb = []
         if len(pages) > 1:
-            kb.append(
-                [
-                    {"text": "⬅️ Стр.", "callback": self._cb_game_update_detail, "args": (appid, idx, page - 1)},
-                    {"text": f"{page + 1} / {len(pages)}", "callback": self._cb_noop},
-                    {"text": "Стр. ➡️", "callback": self._cb_game_update_detail, "args": (appid, idx, page + 1)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_game_update_detail, (appid, idx), page, len(pages)))
 
         nav_row = []
         if idx > 0:
@@ -3344,6 +4563,7 @@ class SteamMod(loader.Module):
 
         if upd.get("url"):
             kb.append([{"text": "🌐 Открыть в Steam News", "url": upd["url"]}])
+        kb.append([{"text": "📦 Билды и файлы (Steam)", "callback": self._cb_game_build_files, "args": (appid, 0)}])
         kb.append(
             [
                 {"text": "📋 К списку", "callback": self._cb_game_updates, "args": (appid,)},
@@ -3358,8 +4578,8 @@ class SteamMod(loader.Module):
         call: InlineCall,
         appid: str,
         mode: str = "top",
-        page: int = 0,
         deal_idx: int | None = None,
+        page: int = 0,
     ):
         if mode == "all" and not self._get_cache(f"reg_prices_all_{self._get_base_currency()}_{appid}"):
             await call.answer("⏳ Выполняется сбор цен по всем регионам Steam (~12 сек)...", show_alert=False)
@@ -3389,20 +4609,14 @@ class SteamMod(loader.Module):
 
         kb = []
         if total_pages > 1:
-            kb.append(
-                [
-                    {"text": "◀️", "callback": self._cb_game_prices, "args": (appid, mode, page - 1, deal_idx)},
-                    {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                    {"text": "▶️", "callback": self._cb_game_prices, "args": (appid, mode, page + 1, deal_idx)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_game_prices, (appid, mode, deal_idx), page, total_pages))
         if mode == "top":
             kb.append(
                 [
                     {
                         "text": "🌍 Загрузить все регионы Steam",
                         "callback": self._cb_game_prices,
-                        "args": (appid, "all", 0, deal_idx),
+                        "args": (appid, "all", deal_idx, 0),
                     }
                 ]
             )
@@ -3467,6 +4681,52 @@ class SteamMod(loader.Module):
             photo=screens[idx],
             reply_markup=kb,
         )
+
+    def _build_page_nav(
+        self,
+        callback,
+        base_args: tuple,
+        page: int,
+        total_pages: int,
+        label: str | None = None,
+    ) -> list[list[dict]]:
+        """
+        Формирует 1 или 2 ряда инлайн-кнопок пагинации (без обрезки текста в Telegram):
+        - <= 10 стр.: [ ◀️ ] [ 1/8 ] [ ▶️ ]
+        - 11..50 стр.: [ ⏪ -5 ] [ ◀️ ] [ 1/24 ] [ ▶️ ] [ +5 ⏩ ]
+        - > 50 стр.:
+            Ряд 1: [ ◀️ ] [ 1/87 ] [ ▶️ ]
+            Ряд 2: [ ⏮ -10 ] [ ⏪ -5 ] [ +5 ⏩ ] [ +10 ⏭ ]
+        """
+        if total_pages <= 1:
+            return []
+        lbl = label or f"{page + 1}/{total_pages}"
+        if total_pages > 50:
+            row1 = [
+                {"text": "◀️", "callback": callback, "args": (*base_args, page - 1)},
+                {"text": lbl, "callback": self._cb_noop},
+                {"text": "▶️", "callback": callback, "args": (*base_args, page + 1)},
+            ]
+            row2 = [
+                {"text": "⏮ -10", "callback": callback, "args": (*base_args, page - 10)},
+                {"text": "⏪ -5", "callback": callback, "args": (*base_args, page - 5)},
+                {"text": "+5 ⏩", "callback": callback, "args": (*base_args, page + 5)},
+                {"text": "+10 ⏭", "callback": callback, "args": (*base_args, page + 10)},
+            ]
+            return [row1, row2]
+        if total_pages > 10:
+            return [[
+                {"text": "⏪ -5", "callback": callback, "args": (*base_args, page - 5)},
+                {"text": "◀️", "callback": callback, "args": (*base_args, page - 1)},
+                {"text": lbl, "callback": self._cb_noop},
+                {"text": "▶️", "callback": callback, "args": (*base_args, page + 1)},
+                {"text": "+5 ⏩", "callback": callback, "args": (*base_args, page + 5)},
+            ]]
+        return [[
+            {"text": "◀️", "callback": callback, "args": (*base_args, page - 1)},
+            {"text": lbl, "callback": self._cb_noop},
+            {"text": "▶️", "callback": callback, "args": (*base_args, page + 1)},
+        ]]
 
     async def _cb_noop(self, call: InlineCall):
         await call.answer()
@@ -3599,13 +4859,7 @@ class SteamMod(loader.Module):
                 lines.append(f"• <b>{author}</b>{tm}:\n  {body}")
 
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_prof_comments, "args": (steamid, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_prof_comments, "args": (steamid, page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_prof_comments, (steamid,), page, total_pages))
         elif prof.get("is_private"):
             lines.append("<i>🔒 Стена комментариев скрыта настройками приватности профиля.</i>")
         else:
@@ -3704,13 +4958,7 @@ class SteamMod(loader.Module):
                 kb.append(btn_row)
 
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_prof_inv, "args": (steamid, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_prof_inv, "args": (steamid, page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_prof_inv, (steamid,), page, total_pages))
         elif inv["status"] == "private" or prof.get("is_private"):
             lines.append("<i>🔒 Инвентарь пользователя закрыт настройками приватности.</i>")
         else:
@@ -3752,13 +5000,7 @@ class SteamMod(loader.Module):
             lines.append("\n<i>💱 маркет • 🤝 обмен • 🔒 нельзя передать</i>")
 
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_prof_inv_app, "args": (steamid, appid, back_page, item_page - 1)},
-                        {"text": f"{item_page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_prof_inv_app, "args": (steamid, appid, back_page, item_page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_prof_inv_app, (steamid, appid, back_page), item_page, total_pages))
 
         kb.append([{"text": "🌐 Раздел в Steam", "url": f"https://steamcommunity.com/profiles/{steamid}/inventory/#{appid}"}])
         kb.append(
@@ -3812,13 +5054,7 @@ class SteamMod(loader.Module):
 
             text = "\n".join(lines)
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_prof_friends, "args": (steamid, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_prof_friends, "args": (steamid, page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_prof_friends, (steamid,), page, total_pages))
 
         if friends_raw:
             text += "\n\n<i>🎮 в игре • 🟢 в сети • ⚫ не в сети</i>"
@@ -4070,16 +5306,10 @@ class SteamMod(loader.Module):
 
         kb = []
         if total_pages > 1:
-            kb.append(
-                [
-                    {"text": "◀️", "callback": self._cb_game_prices, "args": (appid, mode, total_pages - 1, None)},
-                    {"text": f"1 / {total_pages}", "callback": self._cb_noop},
-                    {"text": "▶️", "callback": self._cb_game_prices, "args": (appid, mode, 1, None)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_game_prices, (appid, mode, None), 0, total_pages))
         if mode == "top":
             kb.append(
-                [{"text": "🌍 Загрузить все регионы Steam", "callback": self._cb_game_prices, "args": (appid, "all", 0, None)}]
+                [{"text": "🌍 Загрузить все регионы Steam", "callback": self._cb_game_prices, "args": (appid, "all", None, 0)}]
             )
         kb.append([{"text": "🎮 Карточка продукта", "callback": self._cb_game_main, "args": (appid,)}])
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
@@ -4189,7 +5419,7 @@ class SteamMod(loader.Module):
                 {"text": "▶️", "callback": self._cb_deal_nav, "args": (idx + 1,)},
             ],
             [
-                {"text": "💱 Цены по регионам", "callback": self._cb_game_prices, "args": (aid, self.config["price_mode"], 0, idx)},
+                {"text": "💱 Цены по регионам", "callback": self._cb_game_prices, "args": (aid, self.config["price_mode"], idx, 0)},
                 {"text": "✖️ Закрыть", "action": "close"},
             ],
         ]
@@ -4252,17 +5482,47 @@ class SteamMod(loader.Module):
         await self._send_stats_form(m, stats, is_edit=False)
 
     async def _send_stats_form(self, target, stats: dict, is_edit: bool):
+        online_now = stats.get("online_now", 0)
+        in_game_now = stats.get("in_game_now", 0)
+        in_game_pct = (in_game_now / online_now * 100) if (online_now and in_game_now) else 0.0
+
         lines = [
-            "📊 <b>Статистика платформы Steam</b>\n",
-            f"👥 <b>В сети сейчас:</b> <code>{stats['online_now']:,}</code>",
-            f"📈 <b>Пик (48 ч.):</b> <code>{stats['peak_48h']:,}</code>",
+            "📊 <b>Глобальная статистика платформы Steam</b>\n",
+            "🌐 <b>Активность пользователей:</b>",
+            f"• 👥 <b>В сети сейчас:</b> <code>{online_now:,}</code>",
         ]
-        if stats["total_products"]:
-            lines.append(f"🗂 <b>Позиций в каталоге:</b> <code>{stats['total_products']:,}</code>")
-        if stats["games_online"]:
-            lines.append("\n📌 <b>Лидеры по онлайну:</b>")
-            for name, cnt in stats["games_online"]:
-                lines.append(f"• <b>{utils.escape_html(name)}:</b> <code>{cnt:,}</code>")
+        if in_game_now:
+            lines.append(f"• 🎮 <b>В игре сейчас:</b> <code>{in_game_now:,}</code> (<b>{in_game_pct:.1f}%</b> от онлайна)")
+        lines.append(f"• 📈 <b>Пик в сети (48 ч.):</b> <code>{stats.get('peak_48h', 0):,}</code>")
+        if stats.get("in_game_peak_48h"):
+            lines.append(f"• 🔥 <b>Пик в игре (48 ч.):</b> <code>{stats['in_game_peak_48h']:,}</code>")
+        if stats.get("min_48h"):
+            lines.append(f"• 📉 <b>Минимум в сети (48 ч.):</b> <code>{stats['min_48h']:,}</code>")
+
+        if stats.get("total_products") or stats.get("total_games"):
+            lines.append(f"\n🗂 <b>Каталог Steam Store (регион {stats.get('cc', 'KZ')}):</b>")
+            if stats.get("total_products"):
+                lines.append(f"• Всего позиций: <code>{stats['total_products']:,}</code>")
+            sub_parts = []
+            if stats.get("total_games"):
+                sub_parts.append(f"Игр: <code>{stats['total_games']:,}</code>")
+            if stats.get("total_dlc"):
+                sub_parts.append(f"DLC: <code>{stats['total_dlc']:,}</code>")
+            if stats.get("total_specials"):
+                sub_parts.append(f"Со скидкой: <code>{stats['total_specials']:,}</code>")
+            if sub_parts:
+                lines.append("• " + " • ".join(sub_parts))
+
+        if stats.get("games_online"):
+            lines.append("\n📌 <b>Лидеры по текущему онлайну (Топ-10):</b>")
+            for idx, (name, cnt) in enumerate(stats["games_online"], 1):
+                share = f" ({cnt / in_game_now * 100:.1f}%)" if in_game_now > 0 else ""
+                lines.append(f"{idx}. <b>{utils.escape_html(name)}:</b> <code>{cnt:,}</code>{share}")
+            if stats.get("top10_sum"):
+                lines.append(f"\n∑ <i>Суммарный онлайн Топ-10:</i> <code>{stats['top10_sum']:,}</code>")
+
+        if stats.get("last_point_ts"):
+            lines.append(f"🕒 <i>Срез телеметрии Valve: {self._fmt_ts(stats['last_point_ts'], '%d.%m.%Y %H:%M')}</i>")
 
         kb = [
             [{"text": "🔄 Обновить", "callback": self._cb_refresh_stats}],
@@ -4474,13 +5734,7 @@ class SteamMod(loader.Module):
 
         kb = []
         if len(results) > 1:
-            kb.append(
-                [
-                    {"text": "◀️", "callback": self._cb_market_nav, "args": (cache_key, idx - 1)},
-                    {"text": f"{idx + 1} / {len(results)}", "callback": self._cb_noop},
-                    {"text": "▶️", "callback": self._cb_market_nav, "args": (cache_key, idx + 1)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_market_nav, (cache_key,), idx, len(results)))
         kb.append([{"text": "🌐 Открыть лот в Steam", "url": market_link}])
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
 
@@ -4603,11 +5857,13 @@ class SteamMod(loader.Module):
             await utils.answer(m, self.strings["invalid_steamid"])
             return
 
-        p1, p2, g1_list, g2_list = await asyncio.gather(
+        p1, p2, g1_list, g2_list, f1_list, f2_list = await asyncio.gather(
             self._get_profile_data(sid1),
             self._get_profile_data(sid2),
             self._get_owned_games_dynamic(sid1),
             self._get_owned_games_dynamic(sid2),
+            self._get_friends_data(sid1),
+            self._get_friends_data(sid2),
         )
         if not p1 or not p2:
             await utils.answer(m, self.strings["invalid_steamid"])
@@ -4616,46 +5872,143 @@ class SteamMod(loader.Module):
         n1 = utils.escape_html(p1.get("name", sid1))
         n2 = utils.escape_html(p2.get("name", sid2))
 
-        def _age(p):
+        def _short_status(p: dict) -> str:
+            if p.get("game_playing"):
+                return f"🎮 {utils.escape_html(p['game_playing'][:18])}"
+            if p.get("html_game_name"):
+                return f"🎮 {utils.escape_html(p['html_game_name'][:18])}"
+            if p.get("online_state") == "online" or p.get("persona_state") == 1:
+                return "🟢 В сети"
+            hdr = p.get("html_status_header", "")
+            if hdr and "сети" in hdr.lower() and "не в сети" not in hdr.lower():
+                return "🟢 В сети"
+            return "⚫ Офлайн"
+
+        def _age(p: dict) -> str:
             if p.get("time_created"):
                 return f"{round((time.time() - p['time_created']) / (365.25 * 86400), 1)} г."
             return utils.escape_html(str(p.get("member_since") or "🔒"))
 
-        def _games_cnt(p, gl):
+        def _games_cnt(p: dict, gl: list) -> str:
             if gl:
-                return str(len(gl))
+                return f"{len(gl):,}"
             c = p.get("counters", {})
             val = p.get("owned_games_count") or c.get("игры") or c.get("games")
-            return str(val) if val is not None else "🔒"
+            return f"{val:,}" if val is not None else "🔒"
+
+        def _friends_cnt(p: dict, fl: list) -> str:
+            if fl:
+                return f"{len(fl):,}"
+            c = p.get("counters", {})
+            val = c.get("друзья") or c.get("friends")
+            return f"{val:,}" if val is not None else "🔒"
+
+        def _badges_cnt(p: dict) -> str:
+            c = p.get("counters", {})
+            val = c.get("значки") or c.get("badges")
+            return f"{val:,}" if val is not None else "🔒"
+
+        def _total_hours(gl: list) -> str:
+            if not gl:
+                return "🔒"
+            hrs = sum(g["playtime"] for g in gl) / 60.0
+            return f"{hrs:,.1f} ч.".replace(",", " ")
+
+        def _recent_hours(p: dict, gl: list) -> str:
+            if p.get("hours_2weeks_xml"):
+                return f"{utils.escape_html(str(p['hours_2weeks_xml']))} ч."
+            mins_2w = sum(g.get("playtime_2w", 0) for g in gl)
+            if mins_2w > 0:
+                return f"{round(mins_2w / 60.0, 1)} ч."
+            return "0 ч." if gl else "🔒"
+
+        def _unplayed_pct(gl: list) -> str:
+            if not gl:
+                return "🔒"
+            zero = sum(1 for g in gl if g.get("playtime", 0) == 0)
+            return f"{zero}/{len(gl)} ({zero / len(gl) * 100:.0f}%)"
+
+        def _fav_game(gl: list) -> str:
+            if not gl:
+                return "🔒"
+            top_g = max(gl, key=lambda x: x.get("playtime", 0))
+            if top_g.get("playtime", 0) <= 0:
+                return "—"
+            h = round(top_g["playtime"] / 60.0, 1)
+            return f"{utils.escape_html(top_g['name'][:20])} ({h} ч.)"
+
+        def _sec_status(p: dict) -> str:
+            bi = p.get("bans_info") or {}
+            v_cnt = int(bi.get("NumberOfVACBans", 0) or (1 if p.get("vac_xml") == "1" else 0))
+            g_cnt = int(bi.get("NumberOfGameBans", 0) or 0)
+            c_ban = bool(bi.get("CommunityBanned", False))
+            has_any_ban = v_cnt > 0 or g_cnt > 0 or c_ban or bool(p.get("html_bans"))
+
+            econ = str(bi.get("EconomyBan") or "none").lower()
+            trade_bad = econ not in ("none", "") or p.get("trade_xml", "None").lower() != "none"
+            lim = p.get("limited_xml") == "1"
+
+            if has_any_ban:
+                b_lbl = []
+                if v_cnt > 0:
+                    b_lbl.append(f"VAC:{v_cnt}")
+                if g_cnt > 0:
+                    b_lbl.append(f"Game:{g_cnt}")
+                if c_ban:
+                    b_lbl.append("Comm")
+                parts_s = [f"🔴 {'/'.join(b_lbl) if b_lbl else 'Бан'}"]
+            else:
+                parts_s = ["🟢 Чисто"]
+            if trade_bad:
+                parts_s.append("🚫 Трейд")
+            if lim:
+                parts_s.append("⚠️ <$5")
+            return " ".join(parts_s)
 
         lines = [
-            "⚖️ <b>Сравнение профилей Steam</b>\n",
-            f"👤 <b>1:</b> <a href='https://steamcommunity.com/profiles/{sid1}'>{n1}</a>",
-            f"👤 <b>2:</b> <a href='https://steamcommunity.com/profiles/{sid2}'>{n2}</a>\n",
+            "⚖️ <b>Детальное сравнение профилей Steam</b>\n",
+            f"1️⃣ <a href='https://steamcommunity.com/profiles/{sid1}'><b>{n1}</b></a> ({_short_status(p1)})",
+            f"2️⃣ <a href='https://steamcommunity.com/profiles/{sid2}'><b>{n2}</b></a> ({_short_status(p2)})\n",
             f"🎖 <b>Уровень:</b> <code>{p1.get('level', '🔒')}</code> vs <code>{p2.get('level', '🔒')}</code>",
             f"📅 <b>Возраст:</b> <code>{_age(p1)}</code> vs <code>{_age(p2)}</code>",
+            f"🌍 <b>Регион:</b> <code>{utils.escape_html(str(p1.get('country') or p1.get('location') or '🔒')[:16])}</code> vs "
+            f"<code>{utils.escape_html(str(p2.get('country') or p2.get('location') or '🔒')[:16])}</code>",
             f"📚 <b>Игр:</b> <code>{_games_cnt(p1, g1_list)}</code> vs <code>{_games_cnt(p2, g2_list)}</code>",
-            f"🛡️ <b>VAC/Баны:</b> {'🔴' if (p1.get('vac_xml') == '1' or p1.get('html_bans')) else '🟢'} vs "
-            f"{'🔴' if (p2.get('vac_xml') == '1' or p2.get('html_bans')) else '🟢'}",
+            f"⏱ <b>Всего часов:</b> <code>{_total_hours(g1_list)}</code> vs <code>{_total_hours(g2_list)}</code>",
+            f"🕒 <b>За 2 недели:</b> <code>{_recent_hours(p1, g1_list)}</code> vs <code>{_recent_hours(p2, g2_list)}</code>",
+            f"📦 <b>Не играл (0 ч.):</b> <code>{_unplayed_pct(g1_list)}</code> vs <code>{_unplayed_pct(g2_list)}</code>",
+            f"👥 <b>Друзья:</b> <code>{_friends_cnt(p1, f1_list)}</code> vs <code>{_friends_cnt(p2, f2_list)}</code>",
+            f"🏅 <b>Значки:</b> <code>{_badges_cnt(p1)}</code> vs <code>{_badges_cnt(p2)}</code>",
+            f"🛡️ <b>Репутация:</b> {_sec_status(p1)} vs {_sec_status(p2)}",
+            f"⭐ <b>Топ-1 игра (1):</b> {_fav_game(g1_list)}",
+            f"⭐ <b>Топ-1 игра (2):</b> {_fav_game(g2_list)}",
         ]
+
+        # Общие друзья (если списки открыты у обоих)
+        if f1_list and f2_list:
+            f1_ids = {f["steamid"] for f in f1_list if f.get("steamid")}
+            f2_ids = {f["steamid"] for f in f2_list if f.get("steamid")}
+            common_friends = f1_ids & f2_ids
+            lines.append(f"👥 <b>Общих друзей:</b> <code>{len(common_friends)}</code>")
 
         m1 = {g["appid"]: g for g in g1_list}
         m2 = {g["appid"]: g for g in g2_list}
         if m1 and m2:
             common_ids = set(m1.keys()) & set(m2.keys())
-            lines.append(f"\n🤝 <b>Общих игр в библиотеке:</b> <code>{len(common_ids)}</code>")
+            lines.append(f"🤝 <b>Общих игр:</b> <code>{len(common_ids)}</code>")
             if common_ids:
                 common_sorted = sorted(
                     common_ids,
                     key=lambda aid: m1[aid]["playtime"] + m2[aid]["playtime"],
                     reverse=True,
-                )[:8]
-                lines.append("🎮 <b>Топ общих (по суммарным часам):</b>")
+                )[:6]
+                lines.append("\n🎮 <b>Топ общих игр (часы 1️⃣ / 2️⃣):</b>")
                 for aid in common_sorted:
                     gname = utils.escape_html(m1[aid]["name"])
                     h1 = round(m1[aid]["playtime"] / 60, 1)
                     h2 = round(m2[aid]["playtime"] / 60, 1)
-                    lines.append(f"• <b>{gname}</b> — <code>{h1} ч.</code> / <code>{h2} ч.</code>")
+                    lead = "🥇" if h1 > h2 else ("🥈" if h2 > h1 else "🤝")
+                    lines.append(f"• {lead} <b>{gname}</b> — <code>{h1} ч.</code> / <code>{h2} ч.</code>")
         else:
             lines.append("\n<i>🔒 Игровая библиотека одного из профилей скрыта — список общих игр недоступен.</i>")
 
@@ -4751,14 +6104,19 @@ class SteamMod(loader.Module):
             if unlocked:
                 unlocked.sort(key=lambda x: x.get("unlocktime", 0), reverse=True)
                 lines.append("🕒 <b>Последние открытые:</b>")
+                s_indexes = self._build_schema_indexes(schema_map)
                 for a in unlocked[:5]:
                     apiname = (a.get("apiname") or "").strip()
-                    meta = schema_map.get(apiname)
-                    raw_disp = (a.get("name") or (meta["display_name"] if meta else "") or self._humanize_ach_code(apiname)).strip()
-                    raw_desc = (a.get("description") or (meta.get("description", "") if meta else "")).strip()
+                    meta = self._lookup_ach_meta(apiname, schema_map, s_indexes)
+                    has_meta = isinstance(meta, dict) and bool(meta.get("display_name"))
+                    raw_disp = (a.get("name") or (meta["display_name"] if has_meta else "") or self._humanize_ach_code(apiname)).strip()
+                    raw_desc = (a.get("description") or (meta.get("description", "") if has_meta else "")).strip()
                     dt = self._fmt_ts(a["unlocktime"], "%d.%m.%Y") if a.get("unlocktime") else ""
                     desc_part = f" — <i>{utils.escape_html(raw_desc)}</i>" if raw_desc else ""
-                    lines.append(f"• <b>{utils.escape_html(raw_disp)}</b>{desc_part}" + (f" ({dt})" if dt else ""))
+                    lines.append(
+                        f"• <b>{utils.escape_html(raw_disp)}</b>{desc_part}"
+                        + (f" ({dt})" if dt else "")
+                    )
                 lines.append("")
         elif api_key and target_sid:
             lines.append("<i>ℹ️ Личный прогресс недоступен (профиль закрыт или продукт отсутствует в библиотеке).</i>\n")
@@ -5012,13 +6370,7 @@ class SteamMod(loader.Module):
                 )
 
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_server_nav, "args": (host, port, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_server_nav, "args": (host, port, page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_server_nav, (host, port), page, total_pages))
         else:
             lines.append("\n<i>Список игроков пуст или скрыт настройками сервера (A2S_PLAYER).</i>")
 
@@ -5263,43 +6615,57 @@ class SteamMod(loader.Module):
         candidates = common_ids[:45]
 
         cc = self._get_cc()
-        sem = asyncio.Semaphore(4)
         coop_keywords = (
             "кооператив", "co-op", "coop", "совместн", "мультиплеер",
             "multi-player", "multiplayer", "сетевая игра", "online pvp", "shared/split screen",
         )
 
-        async def _check_coop(aid: int) -> dict | None:
-            meta_cache = f"coop_meta_{aid}_{cc}"
-            c_meta = self._get_cache(meta_cache, custom_ttl=86400)
-            if c_meta is None:
+        meta_by_aid: dict[int, dict] = {}
+        uncached_aids: list[int] = []
+        for aid in candidates:
+            c_meta = self._get_cache(f"coop_meta_{aid}_{cc}", custom_ttl=86400)
+            if c_meta is not None:
+                meta_by_aid[aid] = c_meta
+            else:
+                uncached_aids.append(aid)
+
+        if uncached_aids:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_coop_single(aid: int, idx: int):
+                await asyncio.sleep((idx % 4) * 0.12)
                 async with sem:
                     res = await self._fetch(
                         f"https://store.steampowered.com/api/appdetails?appids={aid}&cc={cc}&l=russian&filters=basic,categories",
                         as_json=True,
                         retry_429=True,
                     )
-                node = (res or {}).get(str(aid), {})
-                if not node.get("success") or not isinstance(node.get("data"), dict):
-                    return None
-                c_meta = node["data"]
-                self._set_cache(meta_cache, c_meta, ttl=86400)
+                if isinstance(res, dict):
+                    node = res.get(str(aid)) or {}
+                    if node.get("success") and isinstance(node.get("data"), dict):
+                        c_data = node["data"]
+                        meta_by_aid[aid] = c_data
+                        self._set_cache(f"coop_meta_{aid}_{cc}", c_data, ttl=86400)
 
+            await asyncio.gather(*[_fetch_coop_single(a, i) for i, a in enumerate(uncached_aids)])
+
+        coop_games = []
+        for aid in candidates:
+            c_meta = meta_by_aid.get(aid)
+            if not c_meta:
+                continue
             cats = [c.get("description", "") for c in c_meta.get("categories", []) if c.get("description")]
             matched_cats = [c for c in cats if any(kw in c.lower() for kw in coop_keywords)]
-            if not matched_cats:
-                return None
-
-            return {
-                "appid": str(aid),
-                "name": m1[aid]["name"],
-                "h1": round(m1[aid]["playtime"] / 60, 1),
-                "h2": round(m2[aid]["playtime"] / 60, 1),
-                "categories": matched_cats[:3],
-            }
-
-        checked = await asyncio.gather(*[_check_coop(aid) for aid in candidates])
-        coop_games = [item for item in checked if item]
+            if matched_cats:
+                coop_games.append(
+                    {
+                        "appid": str(aid),
+                        "name": m1[aid]["name"],
+                        "h1": round(m1[aid]["playtime"] / 60, 1),
+                        "h2": round(m2[aid]["playtime"] / 60, 1),
+                        "categories": matched_cats[:3],
+                    }
+                )
         self._set_cache(cache_key, coop_games, ttl=1800)
         return coop_games
 
@@ -5352,13 +6718,7 @@ class SteamMod(loader.Module):
 
         kb = [btn_row] if btn_row else []
         if total_pages > 1:
-            kb.append(
-                [
-                    {"text": "◀️", "callback": self._cb_coop_run, "args": (sid1, sid2, page - 1)},
-                    {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                    {"text": "▶️", "callback": self._cb_coop_run, "args": (sid1, sid2, page + 1)},
-                ]
-            )
+            kb.extend(self._build_page_nav(self._cb_coop_run, (sid1, sid2), page, total_pages))
         kb.append([{"text": "✖️ Закрыть", "action": "close"}])
 
         text = "\n".join(lines)
@@ -5450,13 +6810,7 @@ class SteamMod(loader.Module):
                 lines.append(f"{idx}. <b>{btitle}</b>{binfo}")
 
             if total_pages > 1:
-                kb.append(
-                    [
-                        {"text": "◀️", "callback": self._cb_prof_badges, "args": (steamid, page - 1)},
-                        {"text": f"{page + 1} / {total_pages}", "callback": self._cb_noop},
-                        {"text": "▶️", "callback": self._cb_prof_badges, "args": (steamid, page + 1)},
-                    ]
-                )
+                kb.extend(self._build_page_nav(self._cb_prof_badges, (steamid,), page, total_pages))
         elif api_badges:
             lines.append(f"\n🏆 <b>Всего значков (API):</b> <code>{len(api_badges)}</code>")
         else:
