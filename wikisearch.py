@@ -1,7 +1,7 @@
 # meta pic: https://t.me/Scp079ModulesAssets/2
 # meta developer: @Scp079Modules
 # scope: hikka_only
-# meta banner: https://t.me/Scp079ModulesAssets/2
+# meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/wiki_banner.jpg
 
 from .. import loader, utils
 from telethon.tl.types import Message
