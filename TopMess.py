@@ -1,6 +1,9 @@
 # meta developer: @Scp079Modules
+# meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/TopMess_banner.jpeg
+# requires: matplotlib numpy
 # scope: hikka_min 1.6.2
 # License: MIT - You can modify this file but must keep author credit
+__version__ = (2, 0, 0)
 
 import matplotlib
 matplotlib.use("Agg")
@@ -26,6 +29,7 @@ from .. import loader, utils
 from ..inline.types import InlineCall
 
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from matplotlib import font_manager
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
@@ -57,10 +61,12 @@ NAME_MODES = {
     "both": "Оба сразу",
 }
 
+TIME_RE = re.compile(r"^(\d+)([hdwmyчднмг])$", re.IGNORECASE)
+
 
 @loader.tds
 class Top(loader.Module):
-    """Module for viewing the top list in chat with inline config, filters and name display modes"""
+    """Module for viewing the top list in chat with inline config, filters, time range and name display modes"""
 
     strings = {
         "name": "Top",
@@ -68,6 +74,7 @@ class Top(loader.Module):
         "topchat": "<emoji document_id=5323538339062628165>💬</emoji><b>Top users in</b>",
         "msgcount": "Message count",
         "loading": "<emoji document_id=5780543148782522693>🕒</emoji><b>Counting messages, please wait...</b>",
+        "loading_progress": "<emoji document_id=5780543148782522693>🕒</emoji><b>Counting messages... ({done}/{total})</b>",
         "private_chat": "<emoji document_id=5323538339062628165>💬</emoji><b>Message count in private chat with</b>",
         "user_blocked": "🚫 <b>User</b> <code>{uid}</code> <b>added to blocklist.</b>",
         "already_blocked": "⚠️ <b>User</b> <code>{uid}</code> <b>is already in blocklist.</b>",
@@ -75,6 +82,7 @@ class Top(loader.Module):
         "not_blocked": "ℹ️ <b>User</b> <code>{uid}</code> <b>was not in blocklist.</b>",
         "blocklist_cleared": "🧹 <b>Blocklist cleared.</b>",
         "no_user": "❌ <b>Reply to a message or specify a username/ID.</b>",
+        "bad_time": "❌ <b>Invalid time format.</b> Use: <code>12h</code>, <code>1d</code>, <code>7d</code>, <code>2w</code>, <code>1m</code>, <code>1y</code> (or no args for all time).",
         "chat_cfg_title": (
             "⚙️ <b>Chat Top Settings</b>\n"
             "<i>Select message types to count in this chat.\n"
@@ -97,6 +105,7 @@ class Top(loader.Module):
         "topchat": "<emoji document_id=5323538339062628165>💬</emoji><b>Топ пользователей в</b>",
         "msgcount": "Количество сообщений",
         "loading": "<emoji document_id=5780543148782522693>🕒</emoji><b>Подсчет сообщений начался, пожалуйста подождите...</b>",
+        "loading_progress": "<emoji document_id=5780543148782522693>🕒</emoji><b>Подсчет сообщений... ({done}/{total})</b>",
         "private_chat": "<emoji document_id=5323538339062628165>💬</emoji><b>Количество сообщений в личном чате с</b>",
         "user_blocked": "🚫 <b>Пользователь</b> <code>{uid}</code> <b>добавлен в чёрный список.</b>",
         "already_blocked": "⚠️ <b>Пользователь</b> <code>{uid}</code> <b>уже в чёрном списке.</b>",
@@ -104,6 +113,7 @@ class Top(loader.Module):
         "not_blocked": "ℹ️ <b>Пользователя</b> <code>{uid}</code> <b>нет в чёрном списке.</b>",
         "blocklist_cleared": "🧹 <b>Чёрный список очищен.</b>",
         "no_user": "❌ <b>Ответьте на сообщение или укажите username / ID.</b>",
+        "bad_time": "❌ <b>Неверный формат периода.</b> Примеры: <code>12h</code>, <code>1d</code>, <code>7d</code>, <code>2w</code>, <code>1m</code>, <code>1y</code> (или без аргументов — за всё время).",
         "chat_cfg_title": (
             "⚙️ <b>Настройки топа для этого чата</b>\n"
             "<i>Нажимайте на кнопки, чтобы включать или выключать типы сообщений.\n"
@@ -138,12 +148,46 @@ class Top(loader.Module):
                 validator=loader.validators.Choice(list(NAME_MODES.keys())),
             ),
             loader.ConfigValue(
+                "top_limit",
+                20,
+                "Maximum number of users shown in Top (1–50)",
+                validator=loader.validators.Integer(minimum=1, maximum=50),
+            ),
+            loader.ConfigValue(
                 "blocked_users",
                 [],
                 "Global list of user IDs excluded from Top",
                 validator=loader.validators.Series(loader.validators.Integer()),
             ),
         )
+
+    @staticmethod
+    def _parse_time_filter(raw_arg: str) -> tuple[datetime | None, str | None]:
+        """Парсит период вроде 12h, 7d, 2w, 1m, 1y (и русские ч/д/н/м/г).
+        Возвращает (min_date, label) или (None, None) при ошибке."""
+        match = TIME_RE.match(raw_arg.strip())
+        if not match:
+            return None, None
+
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        if amount <= 0:
+            return None, None
+
+        unit_map = {
+            "h": (timedelta(hours=amount), f"{amount}ч"),
+            "ч": (timedelta(hours=amount), f"{amount}ч"),
+            "d": (timedelta(days=amount), f"{amount}д"),
+            "д": (timedelta(days=amount), f"{amount}д"),
+            "w": (timedelta(weeks=amount), f"{amount}н"),
+            "н": (timedelta(weeks=amount), f"{amount}н"),
+            "m": (timedelta(days=amount * 30), f"{amount}м"),
+            "м": (timedelta(days=amount * 30), f"{amount}м"),
+            "y": (timedelta(days=amount * 365), f"{amount}г"),
+            "г": (timedelta(days=amount * 365), f"{amount}г"),
+        }
+        delta, label = unit_map[unit]
+        return datetime.now(timezone.utc) - delta, label
 
     def _get_chat_settings(self, chat_id: int) -> dict:
         all_chats = self.db.get("Top", "chat_configs", {})
@@ -201,9 +245,7 @@ class Top(loader.Module):
         return set(ft_font.get_charmap().keys())
 
     def _sanitize_chart_line(self, text: str, supported_chars: set[int]) -> str:
-        # Превращает декоративные Unicode-буквы (𝕬𝖓𝖊𝖒𝖔𝖎𝖆 -> Anemoia, 𝓑𝓸𝓷𝓾𝓼𝓟𝓵𝓾𝓼 -> BonusPlus)
         normalized = unicodedata.normalize("NFKC", text)
-        # Оставляем только печатные символы, которые есть в активном шрифте matplotlib
         filtered = "".join(
             ch
             for ch in normalized
@@ -466,7 +508,6 @@ class Top(loader.Module):
 
         raw_target = args[0] if args else None
 
-        # Массовая очистка ЧС по слову all
         if raw_target and raw_target.lower() == "all":
             if is_local:
                 chat_id = utils.get_chat_id(m)
@@ -541,7 +582,13 @@ class Top(loader.Module):
             f"• <b>В этом чате:</b> {c_str}",
         )
 
-    async def _count_user_messages(self, peer, user_id: int, filter_keys: list) -> int:
+    async def _count_user_messages(
+        self,
+        peer,
+        user_id: int,
+        filter_keys: list,
+        min_date: datetime | None = None,
+    ) -> int:
         keys_to_query = ["all"] if "all" in filter_keys else filter_keys
         total = 0
 
@@ -556,7 +603,7 @@ class Top(loader.Module):
                             filter=filter_cls(),
                             from_id=user_id,
                             limit=0,
-                            min_date=None,
+                            min_date=min_date,
                             max_date=None,
                             offset_id=0,
                             add_offset=0,
@@ -573,10 +620,20 @@ class Top(loader.Module):
                     break
         return total
 
-    @loader.command(ru_doc="Посмотреть топ в чате")
+    @loader.command(ru_doc="[12h|1d|7d|2w|1m|1y] — посмотреть топ в чате (без аргументов — за всё время)")
     async def top(self, m: Message):
-        """View top in the chat"""
-        await utils.answer(m, self.strings["loading"])
+        """[12h|1d|7d|2w|1m|1y] — view top in the chat (no args = all time)"""
+        raw_arg = utils.get_args_raw(m).strip()
+        min_date = None
+        time_label = None
+
+        if raw_arg:
+            min_date, time_label = self._parse_time_filter(raw_arg)
+            if min_date is None:
+                await utils.answer(m, self.strings["bad_time"])
+                return
+
+        status_msg = await utils.answer(m, self.strings["loading"])
         client = self.client
 
         if isinstance(m.peer_id, PeerUser):
@@ -586,15 +643,18 @@ class Top(loader.Module):
             chat_type = "chat"
             chat_id = utils.get_chat_id(m)
         else:
-            await utils.answer(m, "Unsupported chat type.")
+            await utils.answer(status_msg, "Unsupported chat type.")
             return
 
         eff_filters, eff_name_mode, blocked_ids, _ = self._get_effective_config(chat_id)
-        filter_badge = (
-            ""
-            if "all" in eff_filters
-            else f" [{', '.join(eff_filters)}]"
-        )
+        badge_parts = []
+        if "all" not in eff_filters:
+            badge_parts.append(", ".join(eff_filters))
+        if time_label:
+            badge_parts.append(f"за {time_label}")
+        filter_badge = f" [{'; '.join(badge_parts)}]" if badge_parts else ""
+
+        top_limit = self.config["top_limit"]
 
         if chat_type == "chat":
             users = await client.get_participants(chat_id)
@@ -604,16 +664,25 @@ class Top(loader.Module):
                 if user.id not in blocked_ids and not user.bot
             }
             message_count = defaultdict(int)
+            total_users = len(users_dict)
 
-            for user_id in users_dict:
-                cnt = await self._count_user_messages(chat_id, user_id, eff_filters)
+            for idx, user_id in enumerate(users_dict, 1):
+                cnt = await self._count_user_messages(chat_id, user_id, eff_filters, min_date)
                 if cnt > 0:
                     message_count[user_id] = cnt
+                if total_users > 25 and idx % 20 == 0:
+                    try:
+                        await utils.answer(
+                            status_msg,
+                            self.strings["loading_progress"].format(done=idx, total=total_users),
+                        )
+                    except Exception:
+                        pass
 
             sorted_message_count = sorted(
                 message_count.items(), key=lambda item: item[1], reverse=True
             )
-            top_users = sorted_message_count[:20]
+            top_users = sorted_message_count[:top_limit]
 
             caption_names = [users_dict[uid][0] for uid, _ in top_users]
             chart_names = [users_dict[uid][1] for uid, _ in top_users]
@@ -628,7 +697,7 @@ class Top(loader.Module):
                 ]
             )
 
-            await self._send_chart(m, chart_names, counts, caption, filter_badge, eff_name_mode)
+            await self._send_chart(status_msg, chart_names, counts, caption, filter_badge, eff_name_mode)
 
         else:
             me = await client.get_me()
@@ -637,7 +706,7 @@ class Top(loader.Module):
 
             message_counts = []
             for p in participants:
-                cnt = await self._count_user_messages(chat_id, p.id, eff_filters)
+                cnt = await self._count_user_messages(chat_id, p.id, eff_filters, min_date)
                 cap_name, ch_name = self._format_user_names(p, eff_name_mode)
                 message_counts.append((cap_name, ch_name, cnt))
 
@@ -657,7 +726,7 @@ class Top(loader.Module):
                 ]
             )
 
-            await self._send_chart(m, chart_names, counts, caption, filter_badge, eff_name_mode)
+            await self._send_chart(status_msg, chart_names, counts, caption, filter_badge, eff_name_mode)
 
     async def _send_chart(
         self,
@@ -749,7 +818,6 @@ class Top(loader.Module):
             if fig is not None:
                 fig.clear()
                 plt.close(fig)
-            plt.close("all")
             buf.close()
             gc.collect()
 
