@@ -1,7 +1,5 @@
 # meta developer: @Scp079Modules
 # meta banner: https://raw.githubusercontent.com/Scp079TheOldAi/UserBot-Mods_Scp_079_modules/main/assets/Compliments_banner.jpeg
-# License: MIT - You can modify this file but must keep author credit
-# scope: hikka_min 1.6.2
 __version__ = (4, 0, 0)
 
 import asyncio
@@ -69,7 +67,7 @@ DEFAULT_COMPLIMENTS: List[str] = [
 
 @loader.tds
 class ComplimentsMod(loader.Module):
-    """Инлайн-комплименты для девушек с защитой от флуда и управлением списком."""
+    """Инлайн-комплименты для девушек."""
 
     strings = {
         "name": "Compliments",
