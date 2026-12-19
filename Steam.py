@@ -35,6 +35,71 @@ HTML_VOID_TAGS = frozenset({
 })
 
 
+
+TF2_CLASS_FILTERS = (
+    ("all", "Все"),
+    ("scout", "Scout"),
+    ("soldier", "Soldier"),
+    ("pyro", "Pyro"),
+    ("demoman", "Demo"),
+    ("heavy", "Heavy"),
+    ("engineer", "Engi"),
+    ("medic", "Medic"),
+    ("sniper", "Sniper"),
+    ("spy", "Spy"),
+    ("mvm", "MvM"),
+    ("halloween", "Halloween"),
+)
+
+def _tf2_ach_category(apiname: str, name: str = "", desc: str = "") -> str:
+    api = (apiname or "").upper()
+    txt = f"{api} {name} {desc}".lower()
+    if "MVM" in api or "MANN_VS_MACHINE" in api or "mvm" in txt:
+        return "mvm"
+    if "HALLOWEEN" in api or "TF_HALLOWEEN" in api or "scream fortress" in txt or "хэллоуин" in txt or "мерзмиссии" in txt:
+        return "halloween"
+    for cls_key in ("scout", "soldier", "pyro", "demoman", "heavy", "engineer", "medic", "sniper", "spy"):
+        if f"_{cls_key.upper()}_" in api or api.startswith(f"TF_{cls_key.upper()}"):
+            return cls_key
+    return "all"
+
+def _ach_rarity_badge(pct: float) -> str:
+    if pct < 1.0:
+        return "💎"
+    if pct < 5.0:
+        return "🟣"
+    if pct < 20.0:
+        return "🔵"
+    return "⚪"
+
+def _update_type_badge(title: str) -> str:
+    low = (title or "").lower()
+    if any(k in low for k in ("hotfix", "хотфикс", "fix", "фикс")):
+        return "🔧"
+    if any(k in low for k in ("devblog", "blog", "дневник", "state of")):
+        return "📝"
+    if any(k in low for k in ("halloween", "christmas", "event", "ивент", "сезон", "season", "scream fortress", "swissmas")):
+        return "🎉"
+    if any(k in low for k in ("major", "update", "обновление", "release", "wipe", "вайп")):
+        return "🚀"
+    return "📌"
+
+def _rel_time_ru(ts: int) -> str:
+    if not ts:
+        return ""
+    diff = max(0, int(time.time()) - int(ts))
+    if diff < 3600:
+        return f"{max(1, diff // 60)} мин. назад"
+    if diff < 86400:
+        return f"{diff // 3600} ч. назад"
+    days = diff // 86400
+    if days == 1:
+        return "вчера"
+    if days < 30:
+        return f"{days} дн. назад"
+    months = days // 30
+    return f"{months} мес. назад" if months < 12 else f"{months // 12} г. назад"
+
 def _cc_to_flag(cc: str) -> str:
     """Алгоритмически вычисляет региональный индикатор Юникода (флаг) из ISO-кода страны."""
     cc = (cc or "").strip().upper()
@@ -226,17 +291,19 @@ class _SteamFriendsHTMLParser(HTMLParser):
             if self._card_level == cur_level:
                 self._card_level = None
                 if self._cur and self._cur["steamid"]:
-                    name = re.sub(r"\s+", " ", "".join(self._cur["name_parts"])).strip()
-                    status_txt = re.sub(r"\s+", " ", "".join(self._cur["status_parts"])).strip()
-                    if name:
-                        self.friends.append(
-                            {
-                                "steamid": self._cur["steamid"],
-                                "name": name,
-                                "state": self._cur["state"],
-                                "status_text": status_txt,
-                            }
-                        )
+                    raw_sid = self._cur["steamid"]
+                    if raw_sid.isdigit() and 10 <= len(raw_sid) <= 22:
+                        name = re.sub(r"\s+", " ", "".join(self._cur["name_parts"])).strip()
+                        status_txt = re.sub(r"\s+", " ", "".join(self._cur["status_parts"])).strip()
+                        if name:
+                            self.friends.append(
+                                {
+                                    "steamid": raw_sid,
+                                    "name": name,
+                                    "state": self._cur["state"],
+                                    "status_text": status_txt,
+                                }
+                            )
                 self._cur = None
 
     def handle_data(self, data: str):
@@ -566,6 +633,7 @@ class SteamMod(loader.Module):
             ),
         )
         self.session: aiohttp.ClientSession | None = None
+        self._ephemeral_session: aiohttp.ClientSession | None = None
         self._session_lock = asyncio.Lock()
         self.cache: OrderedDict = OrderedDict()
         self._max_cache_items = 400
@@ -606,10 +674,23 @@ class SteamMod(loader.Module):
                         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
                     },
                 )
+            if self._ephemeral_session is None or self._ephemeral_session.closed:
+                self._ephemeral_session = aiohttp.ClientSession(
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/132.0.0.0 Safari/537.36"
+                        ),
+                    },
+                )
 
     async def on_unload(self):
         if self.session and not self.session.closed:
             await self.session.close()
+        if self._ephemeral_session and not self._ephemeral_session.closed:
+            await self._ephemeral_session.close()
         self.cache.clear()
         self._rate_limits.clear()
         self._inflight_locks.clear()
@@ -630,8 +711,15 @@ class SteamMod(loader.Module):
         history.append(now)
         self._rate_limits[actor_id] = history
         if len(self._rate_limits) > 500:
-            oldest_key = next(iter(self._rate_limits))
-            self._rate_limits.pop(oldest_key, None)
+            stale = [uid for uid, hist in self._rate_limits.items() if not hist or (now - hist[-1] >= window)]
+            for uid in stale:
+                self._rate_limits.pop(uid, None)
+            if len(self._rate_limits) > 500:
+                oldest_key = min(
+                    self._rate_limits,
+                    key=lambda u: self._rate_limits[u][-1] if self._rate_limits[u] else 0.0,
+                )
+                self._rate_limits.pop(oldest_key, None)
         return True
 
     def _get_inflight_lock(self, key: str) -> asyncio.Lock:
@@ -695,14 +783,25 @@ class SteamMod(loader.Module):
         res = dt.strftime(fmt)
         return f"{res} UTC" if "%H:%M" in fmt else res
 
-    def _safe_url(self, url: str) -> str:
-        """Защита от HTML/URI-инъекций в атрибутах href."""
+    def _validate_url(self, url: str) -> str:
+        """Проверяет, что URL использует http/https без HTML-экранирования (для photo= и кнопок)."""
         if not url:
             return ""
         url = str(url).strip()
         if not re.match(r"^https?://", url, re.IGNORECASE):
             return ""
-        return html.escape(url, quote=True)
+        try:
+            parsed = urlsplit(url)
+            if not parsed.hostname or parsed.scheme.lower() not in ("http", "https"):
+                return ""
+        except Exception:
+            return ""
+        return url
+
+    def _safe_url(self, url: str) -> str:
+        """Защита от HTML/URI-инъекций в атрибутах href."""
+        valid = self._validate_url(url)
+        return html.escape(valid, quote=True) if valid else ""
 
     def _mask_secret(self, text: str) -> str:
         if not text:
@@ -751,7 +850,7 @@ class SteamMod(loader.Module):
         photo: str | None = None,
     ):
         """Отправляет инлайн-форму с автоматическим фолбэком на текст при ошибке загрузки фото с CDN."""
-        safe_photo = self._safe_url(photo) if photo else ""
+        safe_photo = self._validate_url(photo) if photo else ""
         if safe_photo:
             cap_text = self._safe_trim_html(text, 880) if self._visible_len(text) > 960 else text
             try:
@@ -785,7 +884,7 @@ class SteamMod(loader.Module):
     ):
         """Безопасное редактирование инлайн-сообщений с учётом типа (текст/медиа) и лимитов Telegram."""
         has_media = self._call_has_media(call, default=is_media_caption)
-        send_photo = (self._safe_url(photo) or None) if (has_media and photo) else None
+        send_photo = (self._validate_url(photo) or None) if (has_media and photo) else None
 
         if has_media and self._visible_len(text) > 960:
             text = self._safe_trim_html(text, 880)
@@ -807,8 +906,9 @@ class SteamMod(loader.Module):
                 k in err_str for k in ("media", "photo", "webpage", "failed to get http", "bad request", "wrong file")
             ):
                 try:
-                    await call.edit(text=text, reply_markup=reply_markup)
-                    self._remember_form_media(call, False)
+                    trimmed_fb = self._safe_trim_html(text, 880) if has_media else text
+                    await call.edit(text=trimmed_fb, reply_markup=reply_markup)
+                    self._remember_form_media(call, has_media)
                     return
                 except Exception:
                     pass
@@ -966,7 +1066,12 @@ class SteamMod(loader.Module):
             flags=re.IGNORECASE | re.DOTALL,
         )
         text = re.sub(r"\[/url\]|\[url=[^\]]*\]", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\[/?[a-zA-Z0-9_=*\"'-]+\]", "", text)
+        def _keep_or_strip_bracket(m_br):
+            inner = m_br.group(1).strip()
+            if re.fullmatch(r"(?:PC|MAC|LINUX|FIX|FIXED|HOTFIX|WIP|TF2|MVM|CS2|RUST|NEW|UI|AUDIO|NET|DEV)", inner, re.IGNORECASE):
+                return f"<code>[{inner.upper()}]</code>"
+            return ""
+        text = re.sub(r"\[([a-zA-Z0-9_=*\"\'-]{2,14})\]", _keep_or_strip_bracket, text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         return text or "<i>Описание изменений отсутствует.</i>"
 
@@ -1036,7 +1141,10 @@ class SteamMod(loader.Module):
                 ):
                     return url.strip()
 
-        return (reply.raw_text or "").strip()
+        raw_reply = (reply.raw_text or "").strip()
+        if len(raw_reply) > 128 and not self._looks_like_url(raw_reply):
+            return ""
+        return raw_reply
 
     def _get_cache(self, key: str, custom_ttl: int | None = None):
         entry = self.cache.get(key)
@@ -1077,7 +1185,8 @@ class SteamMod(loader.Module):
 
         for attempt in range(attempts):
             try:
-                req_fn = self.session.post if method == "POST" else self.session.get
+                client = self._ephemeral_session if cookies else self.session
+                req_fn = client.post if method == "POST" else client.get
                 kwargs = {"timeout": timeout, "headers": headers}
                 if cookies:
                     kwargs["cookies"] = cookies
@@ -1101,7 +1210,11 @@ class SteamMod(loader.Module):
                         raw = raw[:max_bytes]
                     text = raw.decode("utf-8", errors="replace")
                     if as_json:
-                        return json.loads(text)
+                        try:
+                            return json.loads(text)
+                        except json.JSONDecodeError as je:
+                            logger.debug(f"JSON decode error for {self._mask_secret(url)}: {je}")
+                            return None
                     return text
             except Exception as e:
                 logger.debug(f"HTTP request failed: {self._mask_secret(str(e))}")
@@ -1160,7 +1273,13 @@ class SteamMod(loader.Module):
             cid = int(entry.get("eCurrencyCode") or 1)
             sym = entry.get("strSymbol") or cur_code
             return cid, sym
-        return 1, cur_code
+        fallback_map = {
+            "USD": (1, "$"), "GBP": (2, "£"), "EUR": (3, "€"),
+            "RUB": (5, "₽"), "PLN": (6, "zł"), "BRL": (7, "R$"),
+            "TRY": (17, "₺"), "UAH": (18, "₴"), "INR": (24, "₹"),
+            "ARS": (34, "ARS$"), "KZT": (37, "₸"),
+        }
+        return fallback_map.get(cur_code, (1, cur_code))
 
     async def _get_countries_catalog(self) -> list[dict]:
         """Динамически загружает каталог стран (ISO-код, русское название, валюты, население)."""
@@ -1274,6 +1393,24 @@ class SteamMod(loader.Module):
         return (amount / r_src) * r_dst
 
     # ================= КОНВЕРТАЦИЯ И РАЗРЕШЕНИЕ ИДЕНТИФИКАТОРОВ =================
+
+    @staticmethod
+    def _is_valid_steamid64(val: str | int) -> bool:
+        s = str(val).strip()
+        if not s.isdigit():
+            return False
+        n = int(s)
+        return STEAMID64_BASE < n < STEAMID64_BASE + 2**32
+
+    @staticmethod
+    def _extract_host_path(raw: str) -> tuple[str, list[str]]:
+        s = (raw or "").strip().strip("<>()[]\"'.,;")
+        cand = s if re.match(r"^https?://", s, re.IGNORECASE) else f"https://{s}"
+        try:
+            p = urlsplit(cand)
+            return (p.hostname or "").lower(), [seg for seg in (p.path or "").split("/") if seg]
+        except Exception:
+            return "", []
 
     def _convert_steam_ids(self, steamid64: str) -> dict:
         sid64 = int(steamid64)
@@ -1602,9 +1739,10 @@ class SteamMod(loader.Module):
         if html_text:
             pdata = self._extract_js_object(html_text, "g_rgProfileData")
             if isinstance(pdata, dict) and pdata.get("steamid"):
-                sid = str(pdata["steamid"])
-                self._set_cache(cache_key, sid)
-                return sid
+                sid = str(pdata["steamid"]).strip()
+                if self._is_valid_steamid64(sid):
+                    self._set_cache(cache_key, sid)
+                    return sid
 
         return None
 
@@ -1613,14 +1751,10 @@ class SteamMod(loader.Module):
         if raw_input.isdigit():
             return raw_input
 
-        for pattern in (
-            r"store\.steampowered\.com/app/(\d+)",
-            r"steamcommunity\.com/app/(\d+)",
-            r"steamdb\.info/app/(\d+)",
-        ):
-            m = re.search(pattern, raw_input)
-            if m:
-                return m.group(1)
+        host, parts = self._extract_host_path(raw_input)
+        if host in ("store.steampowered.com", "steamcommunity.com", "steamdb.info") and len(parts) >= 2:
+            if parts[0].lower() == "app" and parts[1].isdigit():
+                return parts[1]
 
         results = await self._search_games(raw_input, limit=1)
         if results:
@@ -1758,6 +1892,8 @@ class SteamMod(loader.Module):
             f"https://steamcommunity.com/stats/{appid}/achievements/?l={lang}",
             f"https://steamcommunity.com/stats/{appid}/achievements/?l={lang}&tab=achievements",
         ]
+        if str(appid) == "440":
+            urls.insert(0, f"https://steamcommunity.com/stats/TF2/achievements/?l={lang}")
         for url in urls:
             page_html = await self._fetch(
                 url,
@@ -1906,6 +2042,7 @@ class SteamMod(loader.Module):
         data = await self._fetch(
             f"https://steamhunters.com/api/public/apps/{appid}/achievements",
             as_json=True,
+            retry_429=True,
             max_bytes=8_000_000,
         )
         arr = data if isinstance(data, list) else ((data or {}).get("achievements", []) if isinstance(data, dict) else [])
@@ -2264,7 +2401,7 @@ class SteamMod(loader.Module):
         if m_gname:
             profile["html_game_name"] = html.unescape(m_gname.group(1).strip())
 
-        if "profile_private_info" in html_text:
+        if "profile_private_info" in html_text and profile.get("privacy") != "public":
             profile["privacy"] = "private"
 
         counters = re.findall(
@@ -2545,7 +2682,7 @@ class SteamMod(loader.Module):
                         continue
                     if item.get("playtime_forever") is not None:
                         try:
-                            mins = int(item["playtime_forever"])
+                            mins = int(str(item["playtime_forever"]).replace(",", "").replace(" ", "").strip())
                         except (ValueError, TypeError):
                             mins = 0
                     else:
@@ -2980,7 +3117,7 @@ class SteamMod(loader.Module):
                     "timestamp": ts,
                     "version": self._extract_version_from_text(clean_t, body),
                     "contents": body,
-                    "url": self._safe_url(url_str),
+                    "url": self._validate_url(url_str),
                 }
             )
             return True
@@ -3599,7 +3736,7 @@ class SteamMod(loader.Module):
         )
         if suggest_html:
             matches = re.findall(
-                r'data-ds-appid="(\d+)".*?<div class="match_name">([^<]+)</div>.*?(?:<div class="match_price">([^<]*)</div>)?',
+                r'data-ds-appid="(\d+)".*?<div class="match_name">([^<]+)</div>\s*(?:<div class="match_price">([^<]*)</div>)?',
                 suggest_html,
                 re.DOTALL,
             )
@@ -3642,7 +3779,8 @@ class SteamMod(loader.Module):
 
     async def _get_regional_prices(self, appid: str, mode: str = "top") -> dict:
         base_cur = self._get_base_currency()
-        cache_key = f"reg_prices_{mode}_{base_cur}_{appid}"
+        prio_key = re.sub(r"[^a-z,]", "", (self.config["priority_regions"] or "").lower())
+        cache_key = f"reg_prices_{mode}_{base_cur}_{prio_key}_{appid}"
         cached = self._get_cache(cache_key)
         if cached:
             return cached
@@ -3976,21 +4114,28 @@ class SteamMod(loader.Module):
             off += 9
             version, off = self._read_cstring(resp, off)
 
-            # Extra Data Flag (EDF) — может содержать реальный 64-битный GameID (для CS2/Rust и др.)
+            # Extra Data Flag (EDF) — порядок по спецификации Valve
             if off < len(resp):
                 edf = resp[off]
                 off += 1
-                if edf & 0x80:
+                if edf & 0x80:  # port
                     off += 2
-                if edf & 0x10:
+                if edf & 0x10:  # steamid
                     off += 8
-                if edf & 0x20:
+                if edf & 0x40:  # SourceTV: port (2) + name (cstring)
+                    off += 2
                     _, off = self._read_cstring(resp, off)
-                if edf & 0x40 and off + 8 <= len(resp):
+                if edf & 0x20:  # keywords
+                    _, off = self._read_cstring(resp, off)
+                if edf & 0x01 and off + 8 <= len(resp):  # GameID (64-bit)
                     game_id = struct.unpack_from("<Q", resp, off)[0]
                     real_appid = game_id & 0xFFFFFF
                     if real_appid:
                         appid = real_appid
+
+            # Сбрасываем возможные запоздалые дубликаты A2S_INFO перед A2S_PLAYER
+            while not protocol.queue.empty():
+                protocol.queue.get_nowait()
 
             # 2. A2S_PLAYER (опционально, с таймаутом 2.5 сек)
             players_list: list[dict] = []
@@ -4736,12 +4881,12 @@ class SteamMod(loader.Module):
             for br in branches[:6]:
                 b_dt = f" ({br['date_str']})" if br.get("date_str") else ""
                 lock_ico = " 🔒" if br.get("pwd") else ""
-                lines.append(f"• <code>{utils.escape_html(br['name'])}</code>{lock_ico}: Build <code>{br['buildid']}</code>{b_dt}")
+                lines.append(f"• <code>{utils.escape_html(br['name'])}</code>{lock_ico}: Build <code>{utils.escape_html(str(br['buildid']))}</code>{b_dt}")
 
         if executables:
             lines.append("\n⚙️ <b>Исполняемые файлы запуска:</b>")
             for ex in executables[:5]:
-                os_info = f" [{ex['os'].upper()}{' ' + ex['arch'] if ex.get('arch') else ''}]" if ex.get("os") else ""
+                os_info = f" [{utils.escape_html(ex['os'].upper())}{' ' + utils.escape_html(ex['arch']) if ex.get('arch') else ''}]" if ex.get("os") else ""
                 lines.append(f"• <code>{utils.escape_html(ex['exe'])}</code>{os_info}")
 
         kb = []
@@ -4759,15 +4904,15 @@ class SteamMod(loader.Module):
                 sz_part = f" • <code>{sz_str}</code>" if sz_str else ""
                 if dl_str and dl_str != sz_str:
                     sz_part += f" (загрузка <code>{dl_str}</code>)"
-                gid_part = f"\n   Manifest GID: <code>{dep['gid']}</code>" if dep.get("gid") else ""
-                lines.append(f"• <b>{dname}</b> (<code>{dep['id']}</code>){sz_part}{gid_part}")
+                gid_part = f"\n   Manifest GID: <code>{utils.escape_html(str(dep['gid']))}</code>" if dep.get("gid") else ""
+                lines.append(f"• <b>{dname}</b> (<code>{utils.escape_html(str(dep['id']))}</code>){sz_part}{gid_part}")
 
             if total_pages > 1:
                 kb.extend(self._build_page_nav(self._cb_game_build_files, (appid,), page, total_pages, f"Depots {page + 1}/{total_pages}"))
         elif packages:
             lines.append(f"\n📦 <b>Пакеты подписок Steam Store ({len(packages)} • DLC: {details.get('dlc_count', 0)}):</b>")
             for pkg in packages[:6]:
-                lines.append(f"• SubID <code>{pkg['subid']}</code> — {utils.escape_html(pkg['name'])}")
+                lines.append(f"• SubID <code>{utils.escape_html(str(pkg['subid']))}</code> — {utils.escape_html(pkg['name'])}")
             lines.append("<i>ℹ️ Детальные манифесты депо не отданы PICS-шлюзом для данного AppID.</i>")
         elif not details.get("buildid") and not gc_parts:
             lines.append("\n<i>Техническая информация о депо и манифестах недоступна для данного AppID.</i>")
@@ -4794,7 +4939,14 @@ class SteamMod(loader.Module):
         await call.answer("🔄 Перепроверка источников Steam...", show_alert=False)
         await self._cb_game_build_files(call, appid, page=0)
 
-    async def _cb_game_ach_global(self, call: InlineCall, appid: str, page: int = 0):
+    async def _cb_game_ach_global(
+        self,
+        call: InlineCall,
+        appid: str,
+        page: int = 0,
+        sort_mode: str = "rare",
+        cls_filter: str = "all",
+    ):
         game, achs = await asyncio.gather(
             self._get_game_data(appid),
             self._get_enriched_global_achievements(appid),
@@ -4805,28 +4957,88 @@ class SteamMod(loader.Module):
         if not achs:
             text = f"🏆 <b>Достижения — {title}</b>\n\n<i>У данного продукта нет достижений Steam.</i>"
         else:
-            per_page = 6
-            total_pages = max(1, (len(achs) + per_page - 1) // per_page)
-            page = page % total_pages
-            chunk = achs[page * per_page : (page + 1) * per_page]
+            filtered = list(achs)
+            if str(appid) == "440" and cls_filter != "all":
+                filtered = [
+                    a for a in filtered
+                    if _tf2_ach_category(a.get("apiname", ""), a.get("name", ""), a.get("description", "")) == cls_filter
+                ]
+                if not filtered:
+                    filtered = list(achs)
+                    cls_filter = "all"
 
+            if sort_mode == "common":
+                filtered.sort(key=lambda x: (-x.get("percent", 0.0), x.get("name", "")))
+                sort_lbl = "🟢 От частых к редким"
+            else:
+                filtered.sort(key=lambda x: (x.get("percent", 101.0), x.get("name", "")))
+                sort_lbl = "💎 От самых редких к частым"
+
+            per_page = 6
+            total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
+            page = page % total_pages
+            chunk = filtered[page * per_page : (page + 1) * per_page]
+
+            cls_lbl = f" • {cls_filter.upper()}" if (str(appid) == "440" and cls_filter != "all") else ""
             lines = [
-                f"🏆 <b>Достижения — {title}</b> (всего: <code>{len(achs)}</code> • стр. {page + 1}/{total_pages})\n",
-                "💎 <b>От самых редких к частым:</b>",
+                f"🏆 <b>Достижения — {title}</b>{cls_lbl} (<code>{len(filtered)}</code> • стр. {page + 1}/{total_pages})\n",
+                f"{sort_lbl}:",
             ]
             for idx, a in enumerate(chunk, page * per_page + 1):
-                aname = utils.escape_html(a["name"])
-                pct = a["percent"]
+                pct = float(a.get("percent", 0.0) or 0.0)
+                badge = _ach_rarity_badge(pct)
+                raw_name = a.get("name") or ""
+                if a.get("is_raw_code") and a.get("apiname"):
+                    aname = f"<code>{utils.escape_html(a['apiname'])}</code>"
+                else:
+                    aname = f"<b>{utils.escape_html(raw_name)}</b>"
                 desc = f"\n   <i>{utils.escape_html(a['description'])}</i>" if a.get("description") else ""
-                lines.append(f"{idx}. <b>{aname}</b> — <code>{pct:.2f}%</code>{desc}")
+                lines.append(f"{idx}. {badge} {aname} — <code>{pct:.2f}%</code>{desc}")
 
             if all(a.get("is_raw_code") for a in chunk):
-                lines.append("\n⚠️ <i>Схема названий Steam не ответила — показаны системные коды. Нажмите «🔄 Обновить».</i>")
+                lines.append("\n⚠️ <i>Схема названий Steam не ответила — показаны коды. Нажмите «🔄 Обновить».</i>")
             lines.append(f"\n<i>Личный прогресс:</i> <code>.steamach {appid} [профиль]</code>")
             text = "\n".join(lines)
 
             if total_pages > 1:
-                kb.extend(self._build_page_nav(self._cb_game_ach_global, (appid,), page, total_pages))
+                kb.extend(
+                    self._build_page_nav(
+                        self._cb_game_ach_global,
+                        (appid,),
+                        page,
+                        total_pages,
+                    )
+                )
+                for row in kb:
+                    for btn in row:
+                        if btn.get("callback") is self._cb_game_ach_global and "args" in btn:
+                            p_val = btn["args"][-1]
+                            btn["args"] = (appid, p_val, sort_mode, cls_filter)
+
+            next_sort = "common" if sort_mode == "rare" else "rare"
+            sort_btn_txt = "🟢 Частые сначала" if sort_mode == "rare" else "💎 Редкие сначала"
+            kb.append(
+                [
+                    {
+                        "text": sort_btn_txt,
+                        "callback": self._cb_game_ach_global,
+                        "args": (appid, 0, next_sort, cls_filter),
+                    }
+                ]
+            )
+
+            if str(appid) == "440":
+                row_c1, row_c2 = [], []
+                for idx_c, (ck, clbl) in enumerate(TF2_CLASS_FILTERS):
+                    mark = "•" if ck == cls_filter else ""
+                    btn = {
+                        "text": f"{mark}{clbl}{mark}",
+                        "callback": self._cb_game_ach_global,
+                        "args": (appid, 0, sort_mode, ck),
+                    }
+                    (row_c1 if idx_c < 6 else row_c2).append(btn)
+                kb.append(row_c1)
+                kb.append(row_c2)
 
         kb.append(
             [
@@ -4861,20 +5073,27 @@ class SteamMod(loader.Module):
             )
             return
 
-        lines = [f"🔄 <b>Список обновлений — {title}</b>"]
+        lines = [f"🔄 <b>Обновления — {title}</b>"]
         if build_info.get("buildid"):
-            upd_dt = f" от <code>{build_info['date_str']}</code>" if build_info.get("date_str") else ""
-            lines.append(f"🏷 <b>Актуальный билд:</b> <code>{build_info['buildid']}</code>{upd_dt}")
+            upd_dt = f" • <code>{build_info['date_str']}</code>" if build_info.get("date_str") else ""
+            lines.append(
+                f"<blockquote>🏷 Актуальный билд: <code>{utils.escape_html(str(build_info['buildid']))}</code>{upd_dt}</blockquote>"
+            )
         lines.append("")
 
         kb = []
         row = []
         for idx, upd in enumerate(updates[:8]):
-            ver_badge = f" • {utils.escape_html(upd['version'])}" if upd.get("version") else ""
+            badge = _update_type_badge(upd["title"])
+            rel = _rel_time_ru(upd.get("timestamp", 0))
+            rel_s = f" <i>({rel})</i>" if rel else ""
+            ver_badge = f" • <code>{utils.escape_html(upd['version'])}</code>" if upd.get("version") else ""
+            body_lines = [ln for ln in (upd.get("contents") or "").splitlines() if ln.strip()]
+            hint_s = f" <i>• ~{len(body_lines)} строк</i>" if len(body_lines) >= 20 else ""
             short_title = utils.escape_html(upd["title"])
-            if len(short_title) > 42:
-                short_title = short_title[:39] + "..."
-            lines.append(f"{idx + 1}. <code>{upd['date']}</code>{ver_badge} — {short_title}")
+            if len(short_title) > 40:
+                short_title = short_title[:37] + "..."
+            lines.append(f"{idx + 1}. {badge} <code>{upd['date']}</code>{rel_s}{ver_badge} — {short_title}{hint_s}")
             row.append(
                 {
                     "text": f"{idx + 1}. {upd['date']}",
@@ -5520,16 +5739,20 @@ class SteamMod(loader.Module):
                 logger.debug(f"Watch loop error for {appid}: {e}")
 
         if changed:
-            self._save_watchlist(watchlist)
+            latest_wl = self._get_watchlist()
+            for aid, meta in watchlist.items():
+                if aid in latest_wl:
+                    latest_wl[aid]["buildid"] = meta.get("buildid", latest_wl[aid].get("buildid", ""))
+                    latest_wl[aid]["discount"] = meta.get("discount", latest_wl[aid].get("discount", 0))
+            self._save_watchlist(latest_wl)
 
         if notifications:
-            try:
-                await self._client.send_message(
-                    "me",
-                    "🔔 <b>Уведомления Steam Watch:</b>\n\n" + "\n\n".join(notifications),
-                )
-            except Exception as e:
-                logger.debug(f"Failed to send watch alert: {e}")
+            full_alert = "🔔 <b>Уведомления Steam Watch:</b>\n\n" + "\n\n".join(notifications)
+            for chunk in self._paginate_html(full_alert, chunk_size=3800):
+                try:
+                    await self._client.send_message("me", chunk, parse_mode="html")
+                except Exception as e:
+                    logger.debug(f"Failed to send watch alert: {e}")
 
     # ================= БАЗОВЫЕ КОМАНДЫ МОДУЛЯ =================
 
@@ -5976,7 +6199,8 @@ class SteamMod(loader.Module):
             t0 = time.perf_counter()
             try:
                 timeout = aiohttp.ClientTimeout(total=8)
-                async with self.session.get(url, timeout=timeout) as resp:
+                req_method = self.session.head if url.lower().endswith((".jpg", ".png", ".webp")) else self.session.get
+                async with req_method(url, timeout=timeout) as resp:
                     ms = round((time.perf_counter() - t0) * 1000)
                     icon = "🟢" if resp.status < 400 else "🟡"
                     return f"• {icon} <b>{name}:</b> <code>{ms} мс</code> (HTTP {resp.status})"
@@ -6167,17 +6391,19 @@ class SteamMod(loader.Module):
 
         freebies = []
         if res_html:
-            rows = re.findall(
-                r'data-ds-appid="(\d+)"[^>]*>.*?<span class="title">([^<]+)</span>',
-                res_html,
-                re.DOTALL,
-            )
+            blocks = re.split(r'(?=<a\s[^>]*data-ds-appid=")', res_html)
             seen = set()
-            for aid, raw_title in rows:
-                if aid in seen:
+            for blk in blocks:
+                if "-100%" not in blk:
                     continue
-                seen.add(aid)
-                freebies.append({"appid": aid, "name": html.unescape(raw_title.strip())})
+                m_aid = re.search(r'data-ds-appid="(\d+)"', blk)
+                m_title = re.search(r'<span class="title">([^<]+)</span>', blk)
+                if m_aid and m_title:
+                    aid = m_aid.group(1)
+                    if aid in seen:
+                        continue
+                    seen.add(aid)
+                    freebies.append({"appid": aid, "name": html.unescape(m_title.group(1).strip())})
 
         if not freebies:
             await utils.answer(
@@ -6824,7 +7050,7 @@ class SteamMod(loader.Module):
         await self._safe_form(
             text="\n".join(lines),
             message=m,
-            photo=self._safe_url(grp.get("avatar", "")) or None,
+            photo=self._validate_url(grp.get("avatar", "")) or None,
             reply_markup=kb,
         )
 
