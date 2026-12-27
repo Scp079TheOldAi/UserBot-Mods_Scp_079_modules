@@ -187,6 +187,7 @@ class Game2048Mod(loader.Module):
             ),
         )
         self._games: Dict[str, _Board2048] = {}
+        self._name_cache: Dict[int, str] = {}
         self._owner_id: int = 0
 
     async def client_ready(self, client, db):
@@ -194,16 +195,102 @@ class Game2048Mod(loader.Module):
         self._db = db
         me = await client.get_me()
         self._owner_id = me.id
+        owner_name = self._extract_name(me, me.id)
+        if owner_name:
+            self._name_cache[me.id] = owner_name
 
     @staticmethod
-    def _caller_info(call: InlineCall) -> Tuple[int, str]:
-        user = call.from_user
-        uid = int(user.id)
-        parts = [getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or ""]
-        name = " ".join(p for p in parts if p).strip()
+    def _is_valid_name(name: str, uid_str: str) -> bool:
+        clean = (name or "").strip()
+        return bool(clean and clean != uid_str and clean != "Игрок")
+
+    @staticmethod
+    def _get_caller_obj(call: InlineCall) -> Any:
+        user = getattr(call, "from_user", None)
+        if user is not None:
+            return user
+        for attr in ("_call", "_query", "callback_query"):
+            raw = getattr(call, attr, None)
+            if raw is not None:
+                user = getattr(raw, "from_user", None)
+                if user is not None:
+                    return user
+        return None
+
+    @classmethod
+    def _caller_id(cls, call: InlineCall) -> int:
+        user = cls._get_caller_obj(call)
+        if isinstance(user, int):
+            return user
+        if isinstance(user, dict):
+            return int(user.get("id", 0) or 0)
+        uid = getattr(user, "id", None) if user is not None else None
+        if uid is None:
+            uid = getattr(call, "user_id", 0)
+        return int(uid or 0)
+
+    @staticmethod
+    def _extract_name(user_obj: Any, uid: int) -> str:
+        if not user_obj or isinstance(user_obj, int):
+            return ""
+        if isinstance(user_obj, dict):
+            first = (user_obj.get("first_name") or "").strip()
+            last = (user_obj.get("last_name") or "").strip()
+            full = (user_obj.get("full_name") or user_obj.get("title") or "").strip()
+            username = (user_obj.get("username") or "").strip()
+        else:
+            first = (getattr(user_obj, "first_name", None) or "").strip()
+            last = (getattr(user_obj, "last_name", None) or "").strip()
+            full = (
+                getattr(user_obj, "full_name", None)
+                or getattr(user_obj, "title", None)
+                or ""
+            ).strip()
+            username = (getattr(user_obj, "username", None) or "").strip()
+
+        name = " ".join(p for p in (first, last) if p).strip()
         if not name:
-            name = f"@{user.username}" if getattr(user, "username", None) else str(uid)
-        return uid, name[:32]
+            name = full
+        if not name and username:
+            name = f"@{username.lstrip('@')}"
+        if not name or name == str(uid):
+            return ""
+        return name[:32]
+
+    async def _resolve_user_name(
+        self, uid: int, user_obj: Any = None, saved_name: str = ""
+    ) -> str:
+        uid_str = str(uid)
+        name = self._extract_name(user_obj, uid)
+        if name:
+            self._name_cache[uid] = name
+            return name
+
+        cached = self._name_cache.get(uid, "")
+        if self._is_valid_name(cached, uid_str):
+            return cached
+
+        if uid:
+            try:
+                entity = await self._client.get_entity(uid)
+                resolved = self._extract_name(entity, uid)
+                if resolved:
+                    self._name_cache[uid] = resolved
+                    return resolved
+            except Exception:
+                pass
+
+        if self._is_valid_name(saved_name, uid_str):
+            return saved_name.strip()[:32]
+
+        return "Игрок"
+
+    async def _caller_info(self, call: InlineCall) -> Tuple[int, str]:
+        uid = self._caller_id(call)
+        user_obj = self._get_caller_obj(call)
+        saved_name = (self._get_leaderboard().get(str(uid)) or {}).get("name", "")
+        name = await self._resolve_user_name(uid, user_obj=user_obj, saved_name=saved_name)
+        return uid, name
 
     def _get_leaderboard(self) -> Dict[str, Dict[str, Any]]:
         return self._db.get(self.strings["name"], "leaderboard", {})
@@ -217,7 +304,7 @@ class Game2048Mod(loader.Module):
         entry = lb.get(
             key,
             {
-                "name": name,
+                "name": "",
                 "best_score": 0,
                 "best_tile": 0,
                 "best_size": 4,
@@ -225,7 +312,8 @@ class Game2048Mod(loader.Module):
                 "by_size": {},
             },
         )
-        entry["name"] = name
+        if self._is_valid_name(name, key):
+            entry["name"] = name
         entry["games"] = int(entry.get("games", 0)) + 1
         lb[key] = entry
         self._save_leaderboard(lb)
@@ -241,7 +329,7 @@ class Game2048Mod(loader.Module):
         entry = lb.get(
             key,
             {
-                "name": board.player_name,
+                "name": "",
                 "best_score": 0,
                 "best_tile": 0,
                 "best_size": board.size,
@@ -249,9 +337,12 @@ class Game2048Mod(loader.Module):
                 "by_size": {},
             },
         )
-        entry["name"] = board.player_name
 
         changed = False
+        if self._is_valid_name(board.player_name, key) and entry.get("name") != board.player_name:
+            entry["name"] = board.player_name
+            changed = True
+
         by_size = entry.setdefault("by_size", {})
         sz_rec = by_size.get(skey, {"score": 0, "tile": 0})
         if board.score > int(sz_rec.get("score", 0)):
@@ -393,13 +484,16 @@ class Game2048Mod(loader.Module):
             [{"text": "« Вернуться к игре", "callback": self._cb_back, "args": (gid,)}],
         ]
 
-    def _format_top_text(self, size_filter: int = 0) -> str:
+    async def _render_top_text(self, size_filter: int = 0) -> str:
         lb = self._get_leaderboard()
-        title = "🏆 <b>Топ игроков 2048 (Общий)</b>" if size_filter == 0 else f"🏆 <b>Топ игроков 2048 ({size_filter}×{size_filter})</b>"
+        title = (
+            "🏆 <b>Топ игроков 2048 (Общий)</b>"
+            if size_filter == 0
+            else f"🏆 <b>Топ игроков 2048 ({size_filter}×{size_filter})</b>"
+        )
 
         rows: List[Tuple[int, int, int, str, int]] = []
         for uid_str, data in lb.items():
-            name = data.get("name") or uid_str
             games = int(data.get("games", 0))
             if size_filter == 0:
                 score = int(data.get("best_score", 0))
@@ -413,7 +507,7 @@ class Game2048Mod(loader.Module):
                 tile = int(sz_data.get("tile", 0))
                 sz = size_filter
             if score > 0 or games > 0:
-                rows.append((score, tile, games, name, sz))
+                rows.append((score, tile, games, uid_str, sz))
 
         if not rows:
             return f"{title}\n\n<i>Пока никто не играл в этом режиме.</i>"
@@ -421,13 +515,30 @@ class Game2048Mod(loader.Module):
         rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
         medals = ("🥇", "🥈", "🥉")
         lines = [title, ""]
-        for i, (score, tile, games, name, sz) in enumerate(rows[:10]):
+        changed = False
+
+        for i, (score, tile, games, uid_str, sz) in enumerate(rows[:10]):
+            entry = lb[uid_str]
+            saved = (entry.get("name") or "").strip()
+            if self._is_valid_name(saved, uid_str):
+                name = saved[:32]
+            else:
+                uid_int = int(uid_str) if uid_str.lstrip("-").isdigit() else 0
+                name = await self._resolve_user_name(uid_int, saved_name=saved)
+                if self._is_valid_name(name, uid_str):
+                    entry["name"] = name
+                    changed = True
+
             pos = medals[i] if i < 3 else f"<b>{i + 1}.</b>"
             sz_tag = f" • {sz}×{sz}" if size_filter == 0 else ""
             lines.append(
                 f"{pos} <b>{utils.escape_html(name)}</b> — <code>{score}</code> "
                 f"(плитка <code>{tile}</code> • игр: <code>{games}</code>{sz_tag})"
             )
+
+        if changed:
+            self._save_leaderboard(lb)
+
         return "\n".join(lines)
 
     def _top_markup(self, size_filter: int, gid: Optional[str] = None) -> List[List[Dict[str, Any]]]:
@@ -454,7 +565,7 @@ class Game2048Mod(loader.Module):
         if not board:
             await call.answer("Сессия игры устарела. Запусти новую: .g2048", show_alert=True)
             return None
-        uid, _ = self._caller_info(call)
+        uid = self._caller_id(call)
         if board.player_id != uid:
             await call.answer(
                 f"Эту партию играет {board.player_name}. Остальные нажимать не могут.",
@@ -470,7 +581,7 @@ class Game2048Mod(loader.Module):
         if not board:
             return await call.answer("Сессия устарела.", show_alert=True)
 
-        uid, name = self._caller_info(call)
+        uid = self._caller_id(call)
         if not self.config["allow_others"] and uid != self._owner_id:
             return await call.answer("Владелец бота ограничил запуск игры только для себя.", show_alert=True)
 
@@ -478,6 +589,8 @@ class Game2048Mod(loader.Module):
             return await call.answer(f"Сессию уже занял {board.player_name}.", show_alert=True)
 
         board.player_id = uid
+        board.player_name = self._extract_name(self._get_caller_obj(call), uid) or "Игрок"
+        _, name = await self._caller_info(call)
         board.player_name = name
         self._record_game_start(uid, name)
         await call.edit(self._render_header(board), reply_markup=self._build_markup(gid, board))
@@ -485,8 +598,9 @@ class Game2048Mod(loader.Module):
     async def _cb_lobby_top(self, call: InlineCall, gid: str, size_filter: int):
         if gid not in self._games:
             return await call.answer("Сессия устарела.", show_alert=True)
+        text = await self._render_top_text(size_filter)
         await call.edit(
-            self._format_top_text(size_filter),
+            text,
             reply_markup=self._top_markup(size_filter, gid=gid),
         )
 
@@ -584,7 +698,7 @@ class Game2048Mod(loader.Module):
         await call.edit(self._render_header(board), reply_markup=self._build_markup(gid, board))
 
     async def _cb_close(self, call: InlineCall, gid: str):
-        uid, _ = self._caller_info(call)
+        uid = self._caller_id(call)
         if uid != self._owner_id:
             return await call.answer("Удалить сообщение может только владелец бота.", show_alert=True)
         self._games.pop(gid, None)
@@ -594,13 +708,14 @@ class Game2048Mod(loader.Module):
             await call.edit("🗑 <b>Игра удалена владельцем.</b>")
 
     async def _cb_top_filter(self, call: InlineCall, size_filter: int):
+        text = await self._render_top_text(size_filter)
         await call.edit(
-            self._format_top_text(size_filter),
+            text,
             reply_markup=self._top_markup(size_filter),
         )
 
     async def _cb_top_close(self, call: InlineCall):
-        uid, _ = self._caller_info(call)
+        uid = self._caller_id(call)
         if uid != self._owner_id:
             return await call.answer("Удалить сообщение может только владелец бота.", show_alert=True)
         try:
@@ -649,8 +764,9 @@ class Game2048Mod(loader.Module):
             self._save_leaderboard({})
             return await utils.answer(message, "🗑 <b>Таблица лидеров 2048 сброшена.</b>")
 
+        text = await self._render_top_text(0)
         await self.inline.form(
-            text=self._format_top_text(0),
+            text=text,
             message=message,
             reply_markup=self._top_markup(0),
             disable_security=True,
